@@ -1,10 +1,11 @@
-﻿/* ====================================================================
+/* ====================================================================
  * map.js – Google Photorealistic 3D-tiles ⇄ on-demand voxel / MC view
  * ===================================================================*/
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { WebGPURenderer } from 'three/webgpu';
+import L from './leaflet.js';
+import { reportSceneProgress, resetSceneProgress } from './scene-progress.js';
 
 import { TilesRenderer } from '3d-tiles-renderer';
 import {
@@ -357,6 +358,9 @@ class HUD {
       this.syncSingleSceneToGlobalVoxState(false);
 
     } else {
+      resetSceneProgress();
+      clearTimeout(this._rebuildTimer);
+      this._rebuildTimer = null;
       // Switch back to voxel earth mode
       singleScenePanel.classList.add('hidden');
       document.body.classList.remove('single-scene-active');
@@ -383,6 +387,7 @@ class HUD {
       ensureTiles(serverUrl, key);
       const [lat, lon] = this.getLatLon();
       retargetTiles(lat, lon);
+      this.setStatus(`Streaming ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
     }
   }
 
@@ -402,7 +407,7 @@ class HUD {
 
   _initializeSingleSceneControls() {
     const fetchBtn = document.querySelector('#single-scene-fetch');
-    const downloadBtn = document.querySelector('#single-scene-download');
+
     const debugTilesToggle = document.querySelector('#single-scene-debug-tiles');
     const radiusSlider = document.querySelector('#single-scene-radius');
     const rotSlider = document.querySelector('#single-scene-rot');
@@ -475,8 +480,8 @@ class HUD {
 
     const clampRadiusValue = (raw) => {
       const num = parseFloat(raw);
-      if (!Number.isFinite(num)) return 0;
-      return Math.max(0, Math.min(3000, num));
+      if (!Number.isFinite(num)) return 20;
+      return Math.max(20, Math.min(3000, num));
     };
 
     bindSliderToNumericInput(sseSlider, sseValue, { min: 2, max: 64 });
@@ -508,6 +513,8 @@ class HUD {
       return res;
     };
     const applyResolutionChange = async (value, { rebuild = true } = {}) => {
+      clearTimeout(this._rebuildTimer);
+      this._rebuildTimer = null;
       const res = updateResolutionUI(value);
       if (rebuild && state.vox && window.singleSceneViewer?.tilesContainer) {
         await this._rebuildSingleSceneVoxels(res);
@@ -516,14 +523,18 @@ class HUD {
     };
     updateResolutionUI(resInput?.value || resFine?.value || 64);
 
-    // Rotation slider updates (number inputs dispatch events through slider binding)
-    if (rotSlider) {
-      rotSlider.addEventListener('input', async () => {
-        if (state.vox && window.singleSceneViewer?.tilesContainer) {
-          await this._rebuildSingleSceneVoxels(this.getSingleSceneRes());
-        }
-      });
-    }
+    // Coalesce both sliders so fast drags never serialize obsolete scenes.
+    const scheduleBuild = () => {
+      clearTimeout(this._rebuildTimer);
+      if (!state.vox || !window.singleSceneViewer?.tilesContainer) return;
+      this._rebuildTimer = setTimeout(() => {
+        this._rebuildTimer = null;
+        if (state.vox && window.singleSceneViewer?.tilesContainer) this._rebuildSingleSceneVoxels(this.getSingleSceneRes());
+        this._refreshExports();
+      }, 130);
+      applyComplianceState();
+    };
+    rotSlider?.addEventListener('input', scheduleBuild);
 
     // Resolution pills
     resPills.forEach(pill => {
@@ -534,15 +545,9 @@ class HUD {
     });
 
     if (resFine) {
-      const debouncedRebuild = ((fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; })(async res => {
-        if (state.vox && window.singleSceneViewer?.tilesContainer) {
-          await this._rebuildSingleSceneVoxels(res);
-        }
-      }, 200);
-
       resFine.addEventListener('input', e => {
-        const res = updateResolutionUI(e.target.value);
-        debouncedRebuild(res);
+        updateResolutionUI(e.target.value);
+        scheduleBuild();
       });
     }
 
@@ -587,51 +592,56 @@ class HUD {
 
         // If no API key, we'll use the fallback server from config
 
-        if (isNaN(lat) || isNaN(lon)) {
-          this._showSingleSceneLog();
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
           this._logSingleScene('❌ Invalid coordinates. Please select a location on the map.');
           return;
         }
 
         try {
+          clearTimeout(this._rebuildTimer);
+          this._rebuildTimer = null;
           fetchBtn.disabled = true;
+          applyComplianceState();
           fetchBtn.textContent = 'Fetching...';
-          this._showSingleSceneLog();
           this._logSingleScene('Fetching tiles...');
 
           if (!this._singleSceneFetcher) this._singleSceneFetcher = new SingleSceneFetcher();
+          const viewer = window.singleSceneViewer;
           const serverUrl = getActiveServerUrl(apiKey);
           // zoom auto-computed from radius; pass null for zoom and provide radiusM
           const urls = await this._singleSceneFetcher.fetch3DTiles(lat, lon, null, sse, apiKey, this._logSingleScene.bind(this), radiusM, serverUrl);
 
+          if (!viewer || viewer.destroyed || viewer !== window.singleSceneViewer) return;
           if (urls.length === 0) {
             this._logSingleScene('No tiles found for this location');
             return;
           }
 
           // Load the tiles into the existing viewer
-          if (window.singleSceneViewer) {
-            await window.singleSceneViewer.loadGLTFTiles(urls, this._logSingleScene.bind(this));
-          }
+          await viewer.loadGLTFTiles(urls, this._logSingleScene.bind(this));
+          if (viewer.destroyed || viewer !== window.singleSceneViewer) return;
 
           // Mirror global Vox/MC state into Single Scene and pre-bake if needed
+          tileSlider.max = tileSlider.value = viewer.gltfArray.length - 1;
+          this._logSingleScene(`Loaded ${viewer.gltfArray.length} of ${urls.length} tiles`);
           await this.syncSingleSceneToGlobalVoxState(true);
+          if (viewer.destroyed || viewer !== window.singleSceneViewer) return;
 
-          // Show tile controls and enable voxels toggle
-          document.querySelector('#single-scene-tile-controls')?.classList.remove('hidden');
-          document.querySelector('#single-scene-tile-count').textContent = urls.length;
+          const count = viewer.gltfArray.length;
+          _setSliderFill(tileSlider);
+          document.querySelector('#single-scene-tile-count').textContent = count;
+          document.querySelector('#single-scene-tile-controls').hidden = state.vox || count < 2;
 
           // Apply debug state to viewer if present
           if (debugTilesToggle && window.singleSceneViewer?.setDebugTiles) {
             window.singleSceneViewer.setDebugTiles(!!debugTilesToggle.checked);
           }
 
-          this._logSingleScene(`Loaded ${window.singleSceneViewer?.gltfArray.length ?? 0} of ${urls.length} tiles`);
-
         } catch (error) {
           this._logSingleScene(`Error: ${error.message}`);
         } finally {
           fetchBtn.disabled = false;
+          applyComplianceState();
           fetchBtn.textContent = 'Fetch Tiles';
         }
       });
@@ -648,7 +658,9 @@ class HUD {
     if (tileSlider) {
       tileSlider.addEventListener('input', () => {
         const value = parseInt(tileSlider.value);
+        document.querySelector("#single-scene-tile-count").textContent = value + 1;
         if (window.singleSceneViewer && window.singleSceneViewer.gltfArray) {
+          window.singleSceneViewer.render();
           window.singleSceneViewer.gltfArray.forEach((gltf, index) => {
             if (gltf && gltf.scene) {
               gltf.scene.visible = index <= value;
@@ -660,111 +672,60 @@ class HUD {
 
     // No local voxelize toggle; rebuilding is driven by global state + controls
 
-    // Download button (Single Scene panel)
-    if (downloadBtn) {
-      downloadBtn.addEventListener('click', () => {
-        if (window.singleSceneViewer) {
-          window.singleSceneViewer.generateCombineGltf();
-          this._logSingleScene('Export started...');
-        }
-      });
-    }
-
-    // Global Export GLB button (exports whatever is currently visible)
-    const exportGlbBtn = document.getElementById('export-glb-btn');
-    if (exportGlbBtn) {
-      exportGlbBtn.addEventListener('click', async () => {
-        if (exportGlbBtn.disabled) {
-          this._logSingleScene?.('Confirm the export requirements first.');
-          return;
-        }
-        // Prefer Single Scene if active, else main viewer
-        if (window.singleSceneViewer && window.singleSceneViewer.scene) {
-          exportGlbBtn.disabled = true;
-          exportGlbBtn.textContent = 'Preparing GLB…';
-          try {
-            await window.singleSceneViewer.generateCombineGltf();
-            this._logSingleScene?.('GLB exported');
-          } catch (error) { this._logSingleScene?.(`Export failed: ${error.message}`); }
-          finally { exportGlbBtn.textContent = 'Export Current Scene as GLB'; applyComplianceState(); }
-        } else if (window.viewer && window.viewer.scene) {
-          // If you have a main viewer, call its export method here
-          window.viewer.generateCombineGltf?.();
-          // Optionally log to main status
-          this.setStatus?.('Export started (Main Viewer)...');
-        } else {
-          alert('No active scene to export.');
-        }
-      });
-    }
-
-    // Single-Scene now mirrors global MC/vox; remove local MC toggle and handlers
-
-    // ── Export row (format select + button)
-    let exportRow = document.querySelector('#single-scene-export-row');
-    if (!exportRow) {
-      const panel = document.querySelector('#single-scene-panel') || document.body;
-      exportRow = document.createElement('div');
-      exportRow.id = 'single-scene-export-row';
-      exportRow.style.cssText = 'display:flex;align-items:center;gap:.5rem;margin:.5rem 0;';
-      exportRow.innerHTML = `
-      <select id="single-scene-export-format" style="padding:.25rem;">
-        <option value="mcfunction">mcfunction (vanilla)</option>
-        <option value="palette.json">palette JSON (.schem-ready)</option>
-        <option value="nbt">Structure (.nbt)</option>
-        <option value="schem">WorldEdit v2 (.schem)</option>
-        <option value="schematic">MCEdit legacy (.schematic)</option>
-      </select>
-      <button id="single-scene-export-btn" style="padding:.35rem .6rem;">Export</button>
-    `;
-      panel.appendChild(exportRow);
-    }
-    const exportBtn = exportRow.querySelector('#single-scene-export-btn');
-    const exportFmt = exportRow.querySelector('#single-scene-export-format');
-
-    const downloadText = (filename, text) => {
-      const blob = new Blob([text], { type: 'text/plain' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 250);
+    const exportGlbBtn = document.querySelector('#export-glb-btn');
+    const exportBtn = document.querySelector('#single-scene-export-btn');
+    const exportFmt = document.querySelector('#single-scene-export-format');
+    const cancel = document.querySelector('#cancel-export-btn');
+    const checks = [...document.querySelectorAll('[data-single-scene-compliance]')];
+    const inputs = [resInput, resFine, rotSlider, rotValue, ...resPills, exportFmt];
+    let exporting = false;
+    const applyComplianceState = this._refreshExports = () => {
+      const busy = exporting || fetchBtn.disabled || this._building || this._rebuildTimer;
+      const ready = !busy && checks.every(cb => cb.checked);
+      exportBtn.disabled = exportGlbBtn.disabled = !ready;
+      for (const input of inputs) if (input) input.disabled = exporting || fetchBtn.disabled;
     };
-
-    const complianceChecks = Array.from(document.querySelectorAll('[data-single-scene-compliance]'));
-    const applyComplianceState = () => {
-      const ready = complianceChecks.every(cb => cb.checked);
-      [exportBtn, exportGlbBtn].forEach(btn => {
-        if (!btn) return;
-        btn.disabled = !ready;
-      });
-    };
-    complianceChecks.forEach(cb => cb.addEventListener('change', applyComplianceState));
+    checks.forEach(cb => cb.addEventListener('change', applyComplianceState));
     applyComplianceState();
+    cancel.addEventListener('click', () => window.singleSceneViewer?.exportSession.dispose());
 
-    exportBtn.addEventListener('click', async () => {
-      if (exportBtn.disabled) {
-        this._logSingleScene?.('Confirm the export requirements first.');
-        return;
-      }
+    const runExport = async (btn, glb) => {
+      if (btn.disabled) return;
       const viewer = window.singleSceneViewer;
-      const vgrid = viewer?.voxelizer?._voxelGrid;
-      if (!viewer || !vgrid) { this._logSingleScene('❌ No voxel grid to export'); return; }
-
+      const grid = viewer?.voxelizer?._voxelGrid;
+      if (!viewer?.tilesContainer) return this._logSingleScene('No tiles loaded. Fetch a scene first.');
+      if (!glb && !grid) return this._logSingleScene('No voxel grid. Turn on voxels first.');
+      const label = btn.textContent;
+      const progress = this._logSingleScene.bind(this);
       try {
-        exportBtn.disabled = true;
-        exportBtn.textContent = 'Preparing…';
-        const fmt = exportFmt.value;
-        const bytes = await viewer.exportSession.run(vgrid, fmt, text => this._logSingleScene(text));
-        downloadExport(bytes, `structure.${fmt}`);
-        this._logSingleScene(`Exported .${fmt}`);
-      } catch (e) {
-        console.error(e);
-        this._logSingleScene('❌ Export failed');
-      } finally { exportBtn.textContent = 'Export'; applyComplianceState(); }
-    });
-
-    // No duplicate toggle handler — visibility logic handled by the single toggle above
+        exporting = true;
+        applyComplianceState();
+        fetchBtn.disabled = true;
+        btn.textContent = 'Preparing…';
+        cancel.classList.remove('hidden');
+        progress(glb ? 'Preparing GLB…' : 'Preparing export…', 0);
+        if (glb) {
+          const mime = await viewer.generateCombineGltf(progress);
+          progress(mime === 'application/zip' ? 'Exported GLB parts as ZIP' : 'GLB exported');
+        } else {
+          const fmt = exportFmt.value;
+          const file = await viewer.exportSession.run(grid, fmt, progress, undefined, true);
+          const name = `structure.${fmt}${file.type === 'application/zip' ? '.zip' : ''}`;
+          downloadExport(file, name);
+          progress(`Exported ${name}`);
+        }
+      } catch (error) {
+        if (!viewer.destroyed) progress(error.message === 'Export canceled' ? error.message : `Export failed: ${error.message || error}`);
+      } finally {
+        exporting = false;
+        fetchBtn.disabled = false;
+        btn.textContent = label;
+        cancel.classList.add('hidden');
+        applyComplianceState();
+      }
+    };
+    exportGlbBtn.addEventListener('click', () => runExport(exportGlbBtn, true));
+    exportBtn.addEventListener('click', () => runExport(exportBtn, false));
   }
 
   _initializeSingleSceneMap() {
@@ -855,18 +816,8 @@ class HUD {
     if (coordsInput) coordsInput.value = `${lat.toFixed(6)},${lon.toFixed(6)}`;
   }
 
-  _showSingleSceneLog() {
-    const log = document.querySelector('#single-scene-log');
-    if (log) log.classList.remove('hidden');
-  }
-
-  _logSingleScene(message) {
-    const log = document.querySelector('#single-scene-log');
-    if (log) {
-      log.textContent += message + '\n';
-      log.scrollTop = log.scrollHeight;
-    }
-    console.log('[Single Scene]', message);
+  _logSingleScene(message, fraction) {
+    if (document.body.classList.contains('single-scene-active')) reportSceneProgress(message, fraction);
   }
 
   /* Single-Scene helpers */
@@ -876,13 +827,31 @@ class HUD {
     if (!viewer || !container) return;
 
     const vox = container.getObjectByName('singleSceneVoxels');
-    container.children.forEach(ch => {
+    document.querySelector('#single-scene-tile-controls').hidden = showVoxels || viewer.gltfArray.length < 2;
+    viewer.render();
+    const lastTile = Number(document.querySelector('#single-scene-tile-slider').value);
+    container.children.forEach((ch, i) => {
       if (vox && ch === vox) ch.visible = !!showVoxels;
-      else ch.visible = !showVoxels || !vox;
+      else ch.visible = (!showVoxels || !vox) && (showVoxels || i <= lastTile);
     });
   }
 
   async _rebuildSingleSceneVoxels(resolution) {
+    const request = this._building = {};
+    this._refreshExports();
+    try {
+      await this._buildScene(resolution);
+    } catch (error) {
+      if (this._building === request) this._logSingleScene(`Voxelization error: ${error.message || error}`);
+    } finally {
+      if (this._building === request) {
+        this._building = null;
+        this._refreshExports();
+      }
+    }
+  }
+
+  async _buildScene(resolution) {
     const viewer = window.singleSceneViewer;
     const container = viewer?.tilesContainer;
     if (!viewer || !container) { this._logSingleScene('? No tiles loaded'); return; }
@@ -895,31 +864,31 @@ class HUD {
     // Keep the previous preview until the replacement is ready. Serialize only
     // original sources, never the packed preview attached alongside them.
     const old = container.getObjectByName('singleSceneVoxels');
-    container.updateMatrixWorld(true);
-    const source = new THREE.Group();
-    source.matrix.copy(container.matrixWorld); source.matrixAutoUpdate = false;
-    for (const child of container.children) if (child !== old) source.add(child.clone(true));
-    source.updateMatrixWorld(true);
-    const containerBox = new THREE.Box3().setFromObject(source);
-    const containerSize = containerBox.getSize(new THREE.Vector3());
-    const maxDim = Math.max(containerSize.x, containerSize.y, containerSize.z, 1);
-
-    const childDiags = [];
-    for (const child of source.children) {
-      if (!child || child.name === 'singleSceneVoxels') continue;
-      const box = new THREE.Box3().setFromObject(child);
-      if (box.isEmpty()) continue;
-      const diag = box.getSize(new THREE.Vector3()).length();
-      if (Number.isFinite(diag) && diag > 0) childDiags.push(diag);
+    // The normalized source stays immutable until the viewer replaces its container.
+    // Reuse the serialized geometry and texture pixels across resolution changes.
+    if (viewer._sourceContainer !== container) {
+      container.updateMatrixWorld(true);
+      const source = new THREE.Group();
+      source.matrix.copy(container.matrixWorld);
+      source.matrixAutoUpdate = false;
+      for (const child of container.children) if (child !== old) source.add(child.clone(true));
+      source.updateMatrixWorld(true);
+      const containerBox = new THREE.Box3().setFromObject(source);
+      const size = containerBox.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 1);
+      const lengths = source.children.map(child => new THREE.Box3().setFromObject(child)
+        .getSize(new THREE.Vector3()).length()).filter(d => d > 0 && Number.isFinite(d)).sort((a,b) => a-b);
+      const tileDiag = lengths[Math.floor(lengths.length / 2)] || maxDim;
+      viewer._sourceContainer = container;
+      viewer._sourceInfo = { source, containerBox, maxDim, tileDiag };
     }
-    childDiags.sort((a, b) => a - b);
-    const medianDiag = childDiags.length ? childDiags[Math.floor(childDiags.length / 2)] : maxDim;
-    const tileDiag = Math.max(medianDiag, 1e-3);
+    const { source, containerBox, maxDim, tileDiag } = viewer._sourceInfo;
     const densitySetting = Math.max(1, Number(resolution) || 64);
     const tilesAcross = Math.max(1, maxDim / tileDiag);
     const computedResolution = Math.max(8, Math.round(densitySetting * tilesAcross));
-    const approxVoxelMeters = tileDiag / densitySetting;
-    this._logSingleScene(`?? (Re)voxelizing @ ${computedResolution} (~${approxVoxelMeters.toFixed(2)} m voxels per tile).`);
+    this._logSingleScene(`Voxelizing at ${computedResolution} cells`, 0);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (myVersion !== this._ssVoxVersion || viewer.destroyed || viewer.tilesContainer !== container) return;
 
     let vox;
     try {
@@ -931,11 +900,14 @@ class HUD {
         needGrid: true,
         renderMode: 'packed',
         method: getActiveVoxelMethod(),
+        onProgress: (message, fraction) => {
+          if (myVersion === this._ssVoxVersion && !viewer.destroyed) this._logSingleScene(message, fraction);
+        },
         onStart: controller => { viewer._voxelController = controller; },
         preRotateYDeg: rotDeg
       });
     } catch (e) {
-      this._logSingleScene(`? Voxelization error: ${e?.message || e}`);
+      if (myVersion === this._ssVoxVersion && !viewer.destroyed && !/cancelled/i.test(e.message)) this._logSingleScene(`Voxelization error: ${e?.message || e}`);
       return;
     }
 
@@ -959,7 +931,7 @@ class HUD {
       return;
     }
     const voxelMesh = vox.voxelMesh;
-    const rawGrid = vox._voxelGrid; // original grid in the mesh’s creation frame
+
 
     // Preserve original vertex-color material BEFORE any MC swap
     voxelMesh.traverse(n => { if (n.isMesh && !n.userData.origMat) n.userData.origMat = n.material; });
@@ -1733,7 +1705,7 @@ function initializeApp() {
       const root = getActiveServerUrl(key);
       if (key) console.log('got key from localStorage; starting Google tiles');
       else console.log('no API key; using fallback server');
-      ui.setStatus('Loading tiles...');
+      ui.setStatus(`Streaming ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
       updateAttributionFromTileset();
       ensureTiles(root, key);
       retargetTiles(lat, lon);
@@ -2360,6 +2332,7 @@ const VOXEL_UPDATE_INTERVAL = 300;
 
 function loop() {
   requestAnimationFrame(loop);
+  if (window.singleSceneViewer || document.hidden) return;
 
   // Update freecam if enabled
   if (window.freecamUpdateFn) {
@@ -2434,6 +2407,3 @@ function rebaseVoxelGrid(voxelGrid, M) {
     unit: { x: voxelGrid.unit.x * ex, y: voxelGrid.unit.y * ey, z: voxelGrid.unit.z * ez }
   };
 }
-
-
-

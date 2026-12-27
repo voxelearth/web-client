@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { gunzipSync } from 'node:zlib';
-import { setExportBlockPalette, buildBlockGrid, writeStructureNBT } from '../src/assignToBlocksForGLB.js';
+import nbt from 'prismarine-nbt';
+import { BlobReader, Uint8ArrayWriter, ZipReader } from '@zip.js/zip.js';
+import { readFile } from 'node:fs/promises';
+import { setExportBlockPalette, buildBlockGrid, writeStructureNBT, writeMcfunction, writeSpongeSchem, writeMCEditSchematic } from '../src/assignToBlocksForGLB.js';
 import { writeStructureGrid } from '../src/structure-export.js';
 import { buildVoxelExportSurface } from '../src/voxel-export-surface.js';
 import { SingleSceneFetcher } from '../src/SingleSceneFetcher.js';
@@ -17,16 +20,74 @@ assert.equal(surface.stats.visibleFaceCount, 6 * size ** 2);
 assert.equal(surface.geometries[0].groups.length, 1);
 assert.equal(Math.max(...surface.geometries[0].uv), size);
 assert.equal(Math.min(...surface.geometries[0].uv), -size);
-const a = gunzipSync(await writeStructureNBT(blocks)), b = gunzipSync(await writeStructureGrid(blocks));
-assert.deepEqual(b, a, 'Streamed Structure NBT must exactly match the existing uncompressed writer');
+const decode = bytes => nbt.simplify(nbt.parseUncompressed(gunzipSync(bytes)));
+const structure = decode(await writeStructureNBT(blocks));
+assert.equal(structure.blocks.length, size ** 3);
+assert.deepEqual(structure.blocks.at(-1), { pos: [29, 29, 29], state: 0 });
+assert.deepEqual(structure.palette, [{ Name: 'minecraft:stone' }]);
+const lines = (await (await writeMcfunction(blocks, { asBlob: true })).text()).split('\n');
+assert.equal(lines.length, size ** 3);
+assert.equal(lines[8192], 'setblock ~2 ~3 ~9 minecraft:stone');
+assert.equal(lines.at(-1), 'setblock ~29 ~29 ~29 minecraft:stone');
+
 // Sparse, non-cubic data checks crop offsets, axes and empty cells.
 const sparse = { size: { x: 3, y: 2, z: 5 }, palette: ['stone', 'dirt'], data: new Int32Array(30).fill(-1) };
 sparse.data[0] = 1; sparse.data[19] = 0; sparse.data[29] = 1;
-assert.deepEqual(gunzipSync(await writeStructureGrid(sparse)), gunzipSync(await writeStructureNBT(sparse)));
+const compact = { ...sparse, indices: Uint32Array.of(0, 19, 29), data: Int16Array.of(1, 0, 1) };
+assert.deepEqual(gunzipSync(await writeStructureGrid(sparse)), gunzipSync(await writeStructureNBT(compact)));
+assert.deepEqual(decode(await writeStructureGrid(compact)).blocks, [
+  { pos: [0, 0, 0], state: 1 }, { pos: [1, 0, 3], state: 0 }, { pos: [2, 1, 4], state: 1 }
+]);
+const sponge = decode(await writeSpongeSchem(compact));
+assert.deepEqual(sponge.Palette, { 'minecraft:air': 0, 'minecraft:stone': 1, 'minecraft:dirt': 2 });
+assert.deepEqual(sponge.BlockData, Array.from({length: 30}, (_, i) => i === 10 ? 1 : (i === 0 || i === 29 ? 2 : 0)));
+assert.deepEqual(sponge, decode(await writeSpongeSchem(sparse)));
+const wide = { size: { x: 3, y: 1, z: 1 }, palette: Array.from({length: 130}, (_, i) => 'block_' + i), data: Int16Array.of(126, -1, 129) };
+assert.deepEqual(decode(await writeSpongeSchem(wide)).BlockData.map(b => b & 255), [127, 0, 130, 1]);
+
+// Check that XZY slab boundaries and multi-byte IDs do not shift later cells.
+const boundary = {
+  ...wide, size: { x: 1024, y: 2, z: 1024 },
+  indices: Uint32Array.of(1024, 2096127, 1025), data: Int16Array.of(129, 126, 0)
+};
+const streamed = decode(await writeSpongeSchem(boundary)).BlockData;
+assert.equal(streamed.length, 2097153);
+assert.deepEqual(streamed.slice(1048575, 1048579).map(b => b & 255), [127, 130, 1, 1]);
+
+// Do not truncate positions to 32 bits or allocate a 5-billion-cell array.
+const huge = buildBlockGrid({ gridSize: { x: 50000, y: 1, z: 100000 },
+  sparse: { indices: Float64Array.of(0, 4999999999), colors: Uint32Array.of(0, 0) } });
+assert.equal(huge.indices[1], 4999999999);
+assert.deepEqual(decode(await writeStructureGrid(huge)).blocks[1].pos, [49999, 0, 99999]);
+const archive = await writeSpongeSchem(huge, { asBlob: true });
+assert.equal(archive.type, 'application/zip');
+const zip = new ZipReader(new BlobReader(archive), { useWebWorkers: false });
+const files = await zip.getEntries();
+assert.deepEqual(files.map(f => f.filename), ['x0_y0_z0.schem', 'x49999_y0_z99999.schem']);
+for (const file of files) assert.deepEqual(decode(await file.getData(new Uint8ArrayWriter())).BlockData, [1]);
+await zip.close();
 assert.throws(() => buildBlockGrid(grid, { maxCells: 10 }), /too large/);
+const nativeGzip = globalThis.CompressionStream;
+try {
+  globalThis.CompressionStream = undefined;
+  assert.deepEqual(decode(await writeStructureNBT(blocks)), structure);
+} finally { globalThis.CompressionStream = nativeGzip; }
 const realFetch = globalThis.fetch;
 let active = 0, peak = 0;
 try {
+  globalThis.fetch = async url => {
+    assert.equal(url, '/legacy.json');
+    return new Response(await readFile(new URL('../public/legacy.json', import.meta.url)));
+  };
+  const states = decode(await writeMCEditSchematic({
+    size: { x: 2, y: 1, z: 1 }, data: Int16Array.of(0, 1), palette: ['grass_block', 'granite']
+  }));
+  assert.deepEqual(states.Blocks, [2, 1]);
+  assert.deepEqual(states.Data, [0, 1]);
+  const legacy = decode(await writeMCEditSchematic(compact));
+  assert.deepEqual(legacy.Blocks, Array.from({length: 30}, (_, i) => i === 10 ? 1 : (i === 0 || i === 29 ? 3 : 0)));
+  assert.deepEqual(legacy.Data, new Array(30).fill(0));
+  assert.deepEqual(legacy, decode(await writeMCEditSchematic(sparse)));
   globalThis.fetch = async value => {
     active++; peak = Math.max(peak, active);
     await new Promise(resolve => setTimeout(resolve, 5)); active--;
@@ -40,4 +101,4 @@ try {
   assert.equal(peak, 2);
   assert.deepEqual(urls, Array.from({ length: 8 }, (_, i) => `https://example.org/${i}.glb`));
 } finally { globalThis.fetch = realFetch; }
-console.log('Export: greedy surfaces, repeated UVs, occupied bounds, allocation limit and byte-identical Structure NBT passed.');
+console.log('Export: greedy surfaces, repeated UVs, occupied bounds, Minecraft round trips, large positions and tiled archives passed.');

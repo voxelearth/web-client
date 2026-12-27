@@ -4,6 +4,7 @@ import pathBrowserify    from 'path-browserify'
 import { resolve }       from 'path'
 
 export default defineConfig({
+  worker: { format: 'es' },
   build: { target: 'es2020',
         rollupOptions: {
       input: {
@@ -23,6 +24,7 @@ export default defineConfig({
   },
 
   optimizeDeps: {
+    include: ['three/addons/utils/BufferGeometryUtils.js', 'three/addons/libs/fflate.module.js', '@zip.js/zip.js'],
     esbuildOptions: { target: 'es2020' }
   },
 

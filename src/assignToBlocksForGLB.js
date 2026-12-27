@@ -2,11 +2,8 @@
 // Drop‑in upgrade: shared atlas + OKLab + color cache (no 960px assumptions)
 
 import * as THREE from 'three';
-// Browser-safe NBT shim (pure JS). Provides write()/writeUncompressed().
-import * as _nbt from './nbt.js';
-const NBT = _nbt;
-// Removed: minecraft-data and prismarine-schematic (now writing .schem via direct NBT)
-
+export { writeStructureGrid as writeStructureNBT, writeMcfunction, generateMcfunction } from './structure-export.js';
+export { writeSpongeSchem, writeMCEditSchematic } from './schematic-export.js';
 /*
 Globals:
 - VANILLA_ATLAS: loaded from /vanilla.atlas
@@ -112,7 +109,7 @@ const ALPHA_MEAN_THRESHOLD = 0.10;      // ignore mostly transparent pixels in c
 const LOOKUP_QUANT = { r: 32, g: 64, b: 32 }; // 5-6-5 cache
 const VOX_CHUNK_SIZE = 32;
 const MAX_DENSE_BLOCK_GRID = 50_000_000; // >200MB for Int32Array, so fallback to chunked beyond this
-const BLOCKDATA_CHUNK_BYTES = 1 << 20; // stream .schem data in ~1MB chunks
+
 // If voxel colors are 0..255 instead of 0..1, convert on the fly
 function toUnit(cAvg) { return cAvg > 1.0001 ? (cAvg / 255) : cAvg; }
 // ----------------------------------------------------------------------
@@ -355,6 +352,10 @@ function buildBlockKDTree() {
   kdTree = buildKDTree(idx, 0);
 }
 
+// Sparse colors are bytes. Avoid three pow() calls for each occupied voxel.
+const srgbBytes = Float64Array.from({ length: 256 }, (_, i) => i / 255);
+const linearBytes = srgbBytes.map(linearToSrgb);
+
 export function iterateVoxelSamples(voxelGrid, fn) {
   if (!voxelGrid || !voxelGrid.gridSize || typeof fn !== 'function') return;
   const NX = voxelGrid.gridSize.x | 0;
@@ -369,11 +370,12 @@ export function iterateVoxelSamples(voxelGrid, fn) {
     : (c) => c;
   if (voxelGrid.sparse) {
     const { indices, colors } = voxelGrid.sparse;
+    const lut = voxelColorSpace === 'linear' ? linearBytes : srgbBytes;
     for (let at = 0; at < indices.length; at++) {
       const i = indices[at], color = colors[at];
       fn({ x: i % NX, y: Math.floor(i / NX) % NY, z: Math.floor(i / (NX * NY)), linearIndex: i, count: 1,
-        r: toMatcherSpace((color & 255) / 255), g: toMatcherSpace(((color >>> 8) & 255) / 255),
-        b: toMatcherSpace(((color >>> 16) & 255) / 255), alpha: (color >>> 24) / 255 });
+        r: lut[color & 255], g: lut[(color >>> 8) & 255],
+        b: lut[(color >>> 16) & 255], alpha: (color >>> 24) / 255 });
     }
     return;
   }
@@ -1253,16 +1255,31 @@ export function restoreVoxelOriginalMaterial(voxelMesh) {
 // ── EXPORT HELPERS ─────────────────────────────────────────────
 // Build a compact block grid (palette + indexed 3D array) from a voxelGrid.
 // Uses the same KD mapping as MC material assignment to ensure WYSIWYG.
-export function buildBlockGrid(voxelGrid, { maxCells = 50_000_000 } = {}) {
+export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress } = {}) {
   if (!voxelGrid) throw new Error('buildBlockGrid: voxelGrid required');
   // Two sparse passes avoid retaining both an intermediate block-index volume
   // and a second cropped dense volume at the same time.
   const min = { x: Infinity, y: Infinity, z: Infinity }, max = { x: -1, y: -1, z: -1 };
-  iterateVoxelSamples(voxelGrid, ({ x, y, z }) => {
+  let count = 0;
+  const packed = voxelGrid.sparse;
+  const { x: nx, y: ny, z: nz } = voxelGrid.gridSize;
+  const include = (x, y, z) => {
+    count++;
     min.x = Math.min(min.x, x); min.y = Math.min(min.y, y); min.z = Math.min(min.z, z);
     max.x = Math.max(max.x, x); max.y = Math.max(max.y, y); max.z = Math.max(max.z, z);
-  });
+  };
+  if (packed) {
+    // Bounds do not need color conversion. Stop as soon as all six limits are hit.
+    for (let j = 0; j < packed.indices.length; j++) {
+      const i = packed.indices[j];
+      include(i % nx, Math.floor(i / nx) % ny, Math.floor(i / (nx * ny)));
+      if (min.x === 0 && min.y === 0 && min.z === 0 && max.x === nx-1 && max.y === ny-1 && max.z === nz-1) break;
+    }
+    count = packed.indices.length;
+  } else iterateVoxelSamples(voxelGrid, ({ x, y, z }) => include(x, y, z));
+  onProgress?.(.15);
   const hasData = max.x >= 0;
+  if (hasData && !kdTree) throw new Error('No Minecraft blocks available for color matching');
   if (!hasData) min.x = min.y = min.z = 0;
   const size = hasData ? { x: max.x - min.x + 1, y: max.y - min.y + 1, z: max.z - min.z + 1 } : { x: 1, y: 1, z: 1 };
   const SX = size.x | 0;
@@ -1271,37 +1288,59 @@ export function buildBlockGrid(voxelGrid, { maxCells = 50_000_000 } = {}) {
   const total = Math.max(1, SX * SY * SZ);
   if (!Number.isSafeInteger(total) || total > maxCells) throw new Error('Export volume is too large for this device. Reduce capture radius or voxel density.');
   const palette = [];
-  const remap   = new Map(); // BLOCK index -> palette idx
-  const data    = new Int32Array(total);
-  data.fill(-1);
-  const cache = new Int32Array(65536); cache.fill(-1);
-
-  if (hasData) {
+  const remap = new Int32Array(BLOCKS.length).fill(-1);
+  // Large terrain is mostly air. Keep only occupied indices whenever
+  // cheaper than a dense volume, including support for >32-bit positions.
+  const State = BLOCKS.length <= 32768 ? Int16Array : Int32Array;
+  const Index = total <= 2 ** 32 ? Uint32Array : Float64Array;
+  const sparse = total > 65536 && count * (Index.BYTES_PER_ELEMENT + State.BYTES_PER_ELEMENT) < total * State.BYTES_PER_ELEMENT;
+  // A full-bounds preview already has immutable indices in the export frame.
+  const sameFrame = packed && SX === nx && SY === ny && SZ === nz;
+  const indices = sparse ? (sameFrame ? packed.indices : new Index(count)) : null;
+  const data = new State(sparse ? count : total);
+  if (!sparse) data.fill(-1);
+  // Cache the final palette position so each repeated color costs one lookup.
+  const cache = new Int32Array(65536).fill(-1);
+  const match = (key, r, g, b) => {
+    const q = applyBrightnessBias(voxelGrid.blockMatching === 'packed'
+      ? rgbToOKLab(((key & 31) + .5) / 32, (((key >> 5) & 63) + .5) / 64, ((key >> 11) + .5) / 32)
+      : rgbToOKLab(r, g, b));
+    const bIdx = nearestNeighbor(kdTree, q.L, q.a, q.b, { d2: Infinity, idx: -1 }).idx;
+    if (bIdx < 0 || !BLOCKS[bIdx]) throw new Error('Invalid block palette');
+    if (remap[bIdx] < 0) {
+      remap[bIdx] = palette.length;
+      palette.push(BLOCKS[bIdx].name);
+    }
+    return cache[key] = remap[bIdx];
+  };
+  const local = (x, y, z) => x - min.x + SX * (y - min.y + SY * (z - min.z));
+  if (packed) {
+    const lut = voxelGrid.colorSpace === 'linear' ? linearBytes : srgbBytes;
+    const lo = Uint8Array.from(lut, c => Math.min(31, c * 32));
+    const mid = Uint8Array.from(lut, c => Math.min(63, c * 64));
+    for (let j = 0; j < count; j++) {
+      const c = packed.colors[j], r = c & 255, g = (c >>> 8) & 255, b = (c >>> 16) & 255;
+      const key = lo[r] | (mid[g] << 5) | (lo[b] << 11);
+      const p = cache[key] >= 0 ? cache[key] : match(key, lut[r], lut[g], lut[b]);
+      const i = packed.indices[j];
+      const at = sameFrame ? i : local(i % nx, Math.floor(i / nx) % ny, Math.floor(i / (nx * ny)));
+      if (indices && !sameFrame) indices[j] = at;
+      data[indices ? j : at] = p;
+      if ((j & 65535) === 0) onProgress?.(.15 + .85 * j / count);
+    }
+  } else if (hasData) {
+    let cursor = 0;
     iterateVoxelSamples(voxelGrid, ({ x, y, z, r, g, b }) => {
       const key = Math.min(31, Math.max(0, (r * 32) | 0)) + 32 * (Math.min(63, Math.max(0, (g * 64) | 0)) + 64 * Math.min(31, Math.max(0, (b * 32) | 0)));
-      let bIdx = cache[key];
-      if (bIdx < 0) {
-        const q = applyBrightnessBias(voxelGrid.blockMatching === 'packed'
-          ? rgbToOKLab(((key & 31) + .5) / 32, (((key >> 5) & 63) + .5) / 64, ((key >> 11) + .5) / 32)
-          : rgbToOKLab(r, g, b));
-        bIdx = cache[key] = nearestNeighbor(kdTree, q.L, q.a, q.b, { d2: Infinity, idx: -1 }).idx;
-      }
-      if (bIdx < 0 || !BLOCKS[bIdx]) return;
-      const lx = x - min.x;
-      const ly = y - min.y;
-      const lz = z - min.z;
-      if (lx < 0 || ly < 0 || lz < 0 || lx >= SX || ly >= SY || lz >= SZ) return;
-      const lin = lx + SX * (ly + SY * lz);
-      let p = remap.get(bIdx);
-      if (p === undefined) {
-        p = palette.length;
-        palette.push(BLOCKS[bIdx].name);
-        remap.set(bIdx, p);
-      }
-      data[lin] = p;
+      const lin = local(x, y, z);
+      if (indices) indices[cursor] = lin;
+      data[indices ? cursor : lin] = cache[key] >= 0 ? cache[key] : match(key, r, g, b);
+      if ((++cursor & 65535) === 0) onProgress?.(.15 + .85 * cursor / count);
     });
   }
+  onProgress?.(1);
   return {
+    indices,
     size: { x: SX, y: SY, z: SZ },
     offset: { x: min.x, y: min.y, z: min.z },
     data,
@@ -1309,30 +1348,16 @@ export function buildBlockGrid(voxelGrid, { maxCells = 50_000_000 } = {}) {
   };
 }
 
-// vanilla-friendly: one /setblock per filled cell
-export function generateMcfunction(grid, origin = { x: 0, y: 0, z: 0 }) {
-  if (!grid) throw new Error('generateMcfunction: grid required');
-  const { size: { x: SX, y: SY, z: SZ }, data, palette } = grid;
-  const lines = [];
-  const at = (x, y, z) => x + SX * (y + SY * z);
-  for (let z = 0; z < SZ; z++) {
-    for (let y = 0; y < SY; y++) {
-      for (let x = 0; x < SX; x++) {
-        const p = data[at(x, y, z)];
-        if (p >= 0) {
-          const name = `minecraft:${palette[p]}`;
-          lines.push(`setblock ~${origin.x + x} ~${origin.y + y} ~${origin.z + z} ${name}`);
-        }
-      }
-    }
-  }
-  return lines.join('\n');
-}
-
 // palette+indices JSON (simple, easy to convert to .schem/.schematic with external tools)
 export function generatePaletteJSON(grid) {
   if (!grid) throw new Error('generatePaletteJSON: grid required');
   const { size, palette, data } = grid;
+  let entries;
+  if (grid.indices) {
+    // Preserve the row-based interchange format without a dense volume.
+    entries = new Map();
+    for (let j = 0; j < data.length; j++) entries.set(grid.indices[j], data[j]);
+  }
   // Compact: RLE rows to keep files small
   const rows = [];
   const SX = size.x, SY = size.y, SZ = size.z;
@@ -1341,7 +1366,8 @@ export function generatePaletteJSON(grid) {
     for (let y = 0; y < SY; y++) {
       let runVal = null, runLen = 0, row = [];
       for (let x = 0; x < SX; x++) {
-        const v = data[at(x, y, z)];
+        const i = at(x, y, z);
+        const v = entries ? (entries.get(i) ?? -1) : data[i];
         if (runVal === v) runLen++;
         else {
           if (runVal !== null) row.push([runVal, runLen]);
@@ -1353,292 +1379,4 @@ export function generatePaletteJSON(grid) {
     }
   }
   return JSON.stringify({ size, palette, rle: rows }, null, 2);
-}
-
-// ── REAL EXPORTERS: Structure .nbt, Sponge .schem, Legacy .schematic ─────────
-
-// NBT write compatibility: prefer gzipped writer; fallback to writeUncompressed + browser gzip
-async function nbtWriteCompat(payload) {
-  // Prefer gzipped writer if available in shim
-  if (NBT && typeof NBT.write === 'function') {
-    const bytes = await NBT.write(payload);
-    return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  }
-  if (NBT && typeof NBT.writeUncompressed === 'function') {
-    const raw = NBT.writeUncompressed(payload);
-    // Try to gzip using browser API
-    try {
-      if (typeof CompressionStream !== 'undefined') {
-        const cs = new CompressionStream('gzip');
-        const blob = new Blob([raw]);
-        const stream = blob.stream().pipeThrough(cs);
-        const buf = await new Response(stream).arrayBuffer();
-        return new Uint8Array(buf);
-      }
-    } catch {}
-    return raw instanceof Uint8Array ? raw : new Uint8Array(raw);
-  }
-  throw new Error('No NBT write()/writeUncompressed() available');
-}
-
-// Build sparse blocks from the dense grid returned by buildBlockGrid
-function denseToSparse(dense) {
-  const { size, data } = dense;
-  const { W: SX, H: SY, L: SZ } = getGridMetrics(size, data, 'denseToSparse');
-  const blocks = [];
-  const at = (x, y, z) => x + SX * (y + SY * z);
-  for (let z = 0; z < SZ; z++)
-    for (let y = 0; y < SY; y++)
-      for (let x = 0; x < SX; x++) {
-        const p = data[at(x,y,z)];
-        if (p >= 0) blocks.push({ x, y, z, state: p });
-      }
-  return blocks;
-}
-
-const LEGACY_ID_META_FALLBACK = [1, 0];
-let legacyIdMapCache = null;
-let legacyIdMapPromise = null;
-
-function normalizeLegacyName(name) {
-  if (!name) return '';
-  return name.startsWith('minecraft:') ? name.slice('minecraft:'.length) : name;
-}
-
-async function ensureLegacyIdMap() {
-  if (legacyIdMapCache) return legacyIdMapCache;
-  if (!legacyIdMapPromise) {
-    legacyIdMapPromise = (async () => {
-      try {
-        const resp = await fetch('/legacy.json');
-        if (!resp?.ok) throw new Error(`HTTP ${resp?.status} ${resp?.statusText}`);
-        const legacyJson = await resp.json();
-        const map = {};
-        const entries = Object.entries(legacyJson?.blocks || {});
-        for (const [key, value] of entries) {
-          if (typeof value !== 'string') continue;
-          const [idPart, metaPart] = key.split(':');
-          const id = Number.parseInt(idPart, 10);
-          const meta = Number.parseInt(metaPart, 10);
-          if (!Number.isInteger(id) || !Number.isInteger(meta)) continue;
-          const name = normalizeLegacyName(value);
-          if (!name || map[name]) continue; // prefer first mapping encountered
-          map[name] = [id & 255, meta & 15];
-        }
-        legacyIdMapCache = map;
-      } catch (err) {
-        console.warn('writeMCEditSchematic: failed to load legacy palette', err);
-        legacyIdMapCache = {};
-      }
-      return legacyIdMapCache;
-    })();
-  }
-  await legacyIdMapPromise;
-  return legacyIdMapCache;
-}
-
-function legacyIdMetaForName(name, map) {
-  const normalized = normalizeLegacyName(name);
-  return (map && map[normalized]) || LEGACY_ID_META_FALLBACK;
-}
-
-const LEGACY_SCHEM_AXIS_MAX = 0x7fff; // legacy .schematic stores shorts (signed 16-bit)
-
-function getGridMetrics(size, data, ctx = 'grid') {
-  if (!size) throw new Error(`${ctx}: missing grid size`);
-  const W = size.x | 0;
-  const H = size.y | 0;
-  const L = size.z | 0;
-  if (W <= 0 || H <= 0 || L <= 0) {
-    throw new Error(`${ctx}: invalid grid dimensions (${W}x${H}x${L})`);
-  }
-  const total = W * H * L;
-  if (!Number.isSafeInteger(total)) {
-    throw new Error(`${ctx}: grid too large (${W}x${H}x${L}) – reduce resolution or export a chunked grid`);
-  }
-  if (!data) {
-    throw new Error(`${ctx}: dense grid missing data`);
-  }
-  if (data.length !== total) {
-    throw new Error(`${ctx}: dense grid data mismatch (expected ${total}, got ${data.length})`);
-  }
-  return { W, H, L, total };
-}
-
-function encodeVarIntBlockData(metrics, data, paletteIds) {
-  const { W, H, L, total } = metrics;
-  const chunkBytes = Math.min(BLOCKDATA_CHUNK_BYTES, Math.max(1024, total + 16));
-  let chunk = new Uint8Array(chunkBytes);
-  let offset = 0;
-  const chunks = [];
-  let totalBytes = 0;
-
-  const pushChunk = (view) => {
-    chunks.push(view);
-    totalBytes += view.length;
-  };
-
-  const writeByte = (byte) => {
-    if (offset >= chunk.length) {
-      pushChunk(chunk);
-      chunk = new Uint8Array(chunkBytes);
-      offset = 0;
-    }
-    chunk[offset++] = byte;
-  };
-
-  const writeVarInt = (value) => {
-    let v = value >>> 0;
-    do {
-      let b = v & 0x7F;
-      v >>>= 7;
-      if (v !== 0) b |= 0x80;
-      writeByte(b);
-    } while (v !== 0);
-  };
-
-  const at = (x, y, z) => x + W * (y + H * z);
-  for (let y = 0; y < H; y++) {
-    for (let z = 0; z < L; z++) {
-      for (let x = 0; x < W; x++) {
-        const p = data[at(x, y, z)];
-        const id = (p >= 0 && p < paletteIds.length) ? paletteIds[p] : 0;
-        writeVarInt(id);
-      }
-    }
-  }
-
-  if (offset > 0) {
-    pushChunk(chunk.subarray(0, offset));
-  }
-
-  const BlockData = new Uint8Array(totalBytes);
-  let cursor = 0;
-  for (const view of chunks) {
-    BlockData.set(view, cursor);
-    cursor += view.length;
-  }
-  return BlockData;
-}
-
-// Java Structure Block .nbt (gzipped NBT)
-export async function writeStructureNBT(denseGrid, { dataVersion = 3955 } = {}) {
-  if (!denseGrid) throw new Error('writeStructureNBT: grid required');
-  const { size, palette } = denseGrid;
-  getGridMetrics(size, denseGrid.data, 'writeStructureNBT');
-  const paletteNames = Array.isArray(palette) ? palette : [];
-  const blocks = denseToSparse(denseGrid);
-  const fullNames = paletteNames.map(n => `minecraft:${n}`);
-
-  const nbtRoot = {
-    DataVersion: { type: 'int', value: dataVersion },
-    size:       { type: 'list', value: { type: 'int', value: [size.x|0, size.y|0, size.z|0] } },
-    palette: {
-      type: 'list',
-      value: { type: 'compound', value: fullNames.map(name => ({ Name: { type:'string', value: name } })) }
-    },
-    blocks: {
-      type: 'list',
-      value: { type: 'compound', value: blocks.map(b => ({
-        pos:   { type:'list', value: { type:'int', value:[b.x|0, b.y|0, b.z|0] } },
-        state: { type:'int',   value:b.state|0 },
-      })) }
-    },
-    entities: { type: 'list', value: { type: 'compound', value: [] } }
-  };
-
-  const payload = { type: 'compound', name: '', value: nbtRoot };
-  return await nbtWriteCompat(payload);
-}
-
-// Sponge WorldEdit .schem (v2) – dependency-free writer using prismarine-nbt
-export async function writeSpongeSchem(denseGrid, { dataVersion = 3955 } = {}) {
-  if (!denseGrid) throw new Error('writeSpongeSchem: grid required');
-  const { size, palette, data } = denseGrid;
-  const paletteNames = Array.isArray(palette) ? palette : [];
-  const metrics = getGridMetrics(size, data, 'writeSpongeSchem');
-  const { W, H, L } = metrics;
-
-  // Build string->int palette; include air
-  const pal = { 'minecraft:air': 0 };
-  let next = 1;
-  const paletteIds = new Int32Array(paletteNames.length);
-  for (let i = 0; i < paletteNames.length; i++) {
-    const name = paletteNames[i];
-    const full = `minecraft:${name}`;
-    if (!(full in pal)) pal[full] = next++;
-    paletteIds[i] = pal[full];
-  }
-  const paletteMax = next;
-
-  const BlockData = encodeVarIntBlockData(metrics, data, paletteIds);
-
-  const root = {
-    Version:     { type:'int', value: 2 },
-    DataVersion: { type:'int', value: dataVersion },
-    Width:       { type:'short', value: W },
-    Height:      { type:'short', value: H },
-    Length:      { type:'short', value: L },
-    PaletteMax:  { type:'int', value: paletteMax },
-    Palette:     {
-      type:'compound',
-      value: Object.fromEntries(Object.entries(pal).map(([k,v]) => [k, {type:'int', value:v}]))
-    },
-    BlockData:   { type:'byte[]', value: BlockData },
-    Offset:      { type:'int[]', value: [0,0,0] }
-  };
-
-  const payload = { type:'compound', name:'Schematic', value: root };
-  return await nbtWriteCompat(payload);
-}
-
-// Legacy MCEdit .schematic (gzipped NBT)
-export async function writeMCEditSchematic(denseGrid) {
-  if (!denseGrid) throw new Error('writeMCEditSchematic: grid required');
-  const { size, palette, data } = denseGrid;
-  const paletteNames = Array.isArray(palette) ? palette : [];
-  const legacyMap = await ensureLegacyIdMap();
-  const metrics = getGridMetrics(size, data, 'writeMCEditSchematic');
-  const { W, H, L, total } = metrics;
-
-  if (W > LEGACY_SCHEM_AXIS_MAX || H > LEGACY_SCHEM_AXIS_MAX || L > LEGACY_SCHEM_AXIS_MAX) {
-    throw new Error(`writeMCEditSchematic: ${W}x${H}x${L} exceeds the legacy 32k-per-axis limit. Use .schem or reduce resolution.`);
-  }
-
-  let Blocks, DataArray;
-  try {
-    Blocks = new Uint8Array(total);
-    DataArray = new Uint8Array(total);
-  } catch (err) {
-    throw new Error(`writeMCEditSchematic: failed to allocate ${total.toLocaleString()} voxels (${(total/1e6).toFixed(1)}M). Try .schem export or lower detail. Original error: ${err?.message || err}`);
-  }
-
-  // Y-Z-X order for legacy schematic
-  const toIndex = (x, y, z) => y * L * W + z * W + x;
-  const at = (x, y, z) => x + W * (y + H * z);
-  for (let z = 0; z < L; z++)
-    for (let y = 0; y < H; y++)
-      for (let x = 0; x < W; x++) {
-        const p = data[at(x,y,z)];
-        if (p >= 0 && p < paletteNames.length) {
-          const name = paletteNames[p];
-          const [id, meta] = legacyIdMetaForName(name, legacyMap);
-          const idx = toIndex(x,y,z);
-          Blocks[idx] = id & 255;
-          DataArray[idx] = meta & 15;
-        }
-      }
-
-  const root = {
-    Width:      { type:'short', value: W },
-    Height:     { type:'short', value: H },
-    Length:     { type:'short', value: L },
-    Materials:  { type:'string', value: 'Alpha' },
-    Blocks:     { type:'byteArray', value: Blocks },
-    Data:       { type:'byteArray', value: DataArray },
-    Entities:   { type:'list', value:{ type:'compound', value: [] } },
-    TileEntities:{ type:'list', value:{ type:'compound', value: [] } }
-  };
-  const payload = { type:'compound', name:'', value: root };
-  return await nbtWriteCompat(payload);
 }

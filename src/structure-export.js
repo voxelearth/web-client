@@ -1,29 +1,129 @@
-import { ByteWriter, writeUncompressed } from './nbt.js';
+import { writeUncompressed } from './nbt.js';
 
-// Write each occupied block straight to bytes, avoiding two object graphs with
-// several objects and arrays per voxel before NBT encoding even starts.
-export async function writeStructureGrid({ size, palette, data }, dataVersion = 3955) {
+export function volume({ size: { x, y, z }, data, indices }) {
+  const total = x * y * z;
+  if (![x,y,z].every(v => Number.isInteger(v) && v > 0 && v <= 0x7fffffff) || !Number.isSafeInteger(total))
+    throw new Error(`Invalid or unsupported grid dimensions (${x}×${y}×${z})`);
+  if (data.length !== (indices ? indices.length : total)) throw new Error('Block grid data mismatch');
+  return total;
+}
+
+// Feed one bounded batch at a time into gzip. A Blob can travel back from
+// the worker without another contiguous ArrayBuffer for the whole file.
+export async function collect(chunks, { asBlob, onProgress }, gzip = true) {
+  let stream = new ReadableStream({
+    pull(controller) {
+      const next = chunks.next();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    cancel() { chunks.return(); }
+  });
+  if (gzip) {
+    if (typeof CompressionStream === 'function') stream = stream.pipeThrough(new CompressionStream('gzip'));
+    else {
+      const { Gzip } = await import('three/addons/libs/fflate.module.js');
+      let encoder;
+      stream = stream.pipeThrough(new TransformStream({
+        start(out) { encoder = new Gzip({ level: 1 }, bytes => out.enqueue(bytes)); },
+        transform(bytes) { encoder.push(bytes); },
+        flush() { encoder.push(new Uint8Array(), true); }
+      }));
+    }
+  }
+  const response = new Response(stream);
+  const result = asBlob ? await response.blob() : new Uint8Array(await response.arrayBuffer());
+  onProgress?.(1);
+  return result;
+}
+
+function* structureChunks({ size, palette, data, indices }, { dataVersion = 3955, onProgress }) {
+  let count = indices ? indices.length : 0;
+  if (!indices) for (let i = 0; i < data.length; i++) if (data[i] >= 0) count++;
+  if (count > 0x7fffffff) throw new Error('Structure NBT allows up to 2,147,483,647 blocks. Use .schem for tiled output.');
   const head = writeUncompressed({ type: 'compound', name: '', value: {
     DataVersion: { type: 'int', value: dataVersion },
     size: { type: 'list', value: { type: 'int', value: [size.x, size.y, size.z] } },
     palette: { type: 'list', value: { type: 'compound', value: palette.map(name => ({ Name: { type: 'string', value: `minecraft:${name}` } })) } },
+    blocks: { type: 'list', value: { type: 'compound', value: [] } }
   } });
-  let count = 0;
-  for (const value of data) if (value >= 0) count++;
-  const bytes = new ByteWriter(Math.max(65536, head.length + count * 36 + 40));
-  bytes.pushBytes(head.subarray(0, head.length - 1));
-  // TAG_List("blocks"), TAG_Compound, count.
-  bytes.pushBytes([9, 0, 6, 98, 108, 111, 99, 107, 115, 10]); bytes.pushI32(count);
-  for (let i = 0; i < data.length; i++) if (data[i] >= 0) {
-    // TAG_List("pos"), TAG_Int, length 3.
-    bytes.pushBytes([9, 0, 3, 112, 111, 115, 3, 0, 0, 0, 3]);
-    bytes.pushI32(i % size.x); bytes.pushI32(Math.floor(i / size.x) % size.y);
-    bytes.pushI32(Math.floor(i / (size.x * size.y)));
-    bytes.pushBytes([3, 0, 5, 115, 116, 97, 116, 101]); bytes.pushI32(data[i]); bytes.pushByte(0);
+  // Replace empty list length and defer TAG_End until after the entities list.
+  new DataView(head.buffer).setInt32(head.length - 5, count);
+  yield head.subarray(0, head.length - 1);
+  const pos = Uint8Array.of(9, 0, 3, 112, 111, 115, 3, 0, 0, 0, 3);
+  const state = Uint8Array.of(3, 0, 5, 115, 116, 97, 116, 101);
+  const batch = 16384;
+  // Duplicate the invariant tag headers once, then patch only coordinates
+  // and state. Each emitted buffer is independent of the next batch.
+  const template = new Uint8Array(Math.min(batch, count) * 36);
+  if (count) {
+    template.set(pos);
+    template.set(state, 23);
+    for (let n = 36; n < template.length; n *= 2) template.copyWithin(n, 0, n);
   }
-  // Empty entities list, followed by root end.
-  bytes.pushBytes([9, 0, 8, 101, 110, 116, 105, 116, 105, 101, 115, 10, 0, 0, 0, 0, 0]);
-  const raw = bytes.buffer.subarray(0, bytes.length);
-  if (typeof CompressionStream === 'undefined') return raw;
-  return new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+  let j = 0;
+  for (let n = 0; n < count; n += batch) {
+    const bytes = template.slice(0, Math.min(batch, count - n) * 36);
+    const view = new DataView(bytes.buffer);
+    for (let at = 0; at < bytes.length; at += 36, j++) {
+      while (data[j] < 0) j++;
+      const i = indices ? indices[j] : j;
+      view.setInt32(at + 11, i % size.x);
+      view.setInt32(at + 15, Math.floor(i / size.x) % size.y);
+      view.setInt32(at + 19, Math.floor(i / (size.x * size.y)));
+      view.setInt32(at + 31, data[j]);
+      // The final zero-initialized byte closes the block compound.
+    }
+    yield bytes;
+    onProgress?.(Math.min(1, (n + batch) / count) * .98);
+  }
+  yield Uint8Array.of(9, 0, 8, 101, 110, 116, 105, 116, 105, 101, 115, 10, 0, 0, 0, 0, 0);
+}
+
+export async function writeStructureGrid(grid, options = {}) {
+  volume(grid);
+  if (typeof options === 'number') options = { dataVersion: options };
+  return collect(structureChunks(grid, options), options);
+}
+
+function* commands({ size, data, indices, palette }, { origin = { x: 0, y: 0, z: 0 }, onProgress }) {
+  const names = palette.map(name => ' minecraft:' + name);
+  // Reuse text for repeated coordinates. Cap the lookup even when only two
+  // blocks span an enormous range, with direct formatting beyond that range.
+  const axis = (n, from, prefix) => Array.from({ length: Math.min(n, 4096, data.length) }, (_, i) => prefix + (from + i));
+  const xs = axis(size.x, origin.x, 'setblock ~');
+  const ys = axis(size.y, origin.y, ' ~');
+  const zs = axis(size.z, origin.z, ' ~');
+  let lines = [], first = true;
+  for (let j = 0; j < data.length; j++) {
+    if (data[j] < 0) continue;
+    const i = indices ? indices[j] : j;
+    const x = i % size.x, y = Math.floor(i / size.x) % size.y, z = Math.floor(i / (size.x * size.y));
+    lines.push(xs[x] ?? 'setblock ~' + (origin.x + x), ys[y] ?? ' ~' + (origin.y + y),
+      zs[z] ?? ' ~' + (origin.z + z), names[data[j]], '\n');
+    if (lines.length === 8192 * 5) {
+      lines.pop();
+      yield (first ? '' : '\n') + lines.join('');
+      lines = [];
+      first = false;
+      onProgress?.(j / data.length);
+    }
+  }
+  if (lines.length) {
+    lines.pop();
+    yield (first ? '' : '\n') + lines.join('');
+  }
+}
+
+export function generateMcfunction(grid, origin) {
+  return Array.from(commands(grid, { origin })).join('');
+}
+
+export function writeMcfunction(grid, options = {}) {
+  volume(grid);
+  const enc = new TextEncoder();
+  function* encoded() {
+    for (const chunk of commands(grid, options)) yield enc.encode(chunk);
+  }
+  return collect(encoded(), options, false);
 }

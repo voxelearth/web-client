@@ -116,7 +116,7 @@ export class SingleSceneFetcher {
   }
 
   async fetch3DTiles(lat, lng, zoom, targetScreenSpaceError, apiKey, logFn, radiusMeters, rootUrlString) {
-    const radius = Math.max(50, Number.isFinite(radiusMeters) ? radiusMeters : 500);
+    const radius = Math.max(20, Number.isFinite(radiusMeters) ? radiusMeters : 500);
     const centerECEF = cartesianFromDegrees(lng, lat, 0);
     const regionSphere = new Sphere(centerECEF, radius);
     // A root request starts a loading session. Child URLs carry its identifier;
@@ -202,7 +202,7 @@ export class SingleSceneFetcher {
         await this._walkNode(child, baseUrl, regionSphere, apiKey, sessionRef, targetSSE, found, logFn, depth + 1);
         return found;
       }));
-      for (const found of branches) urls.push(...found);
+      for (const found of branches) for (const url of found) urls.push(url);
       return;
     }
 
@@ -213,7 +213,7 @@ export class SingleSceneFetcher {
         await this._walkNode(child, baseUrl, regionSphere, apiKey, sessionRef, targetSSE, found, logFn, depth + 1);
         return found;
       }));
-      for (const found of branches) urls.push(...found);
+      for (const found of branches) for (const url of found) urls.push(url);
       return;
     }
 

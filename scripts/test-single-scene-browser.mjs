@@ -3,12 +3,12 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'vite';
 import { chromium, webkit } from 'playwright';
 
-const name = process.env.VOXEL_BROWSER || 'chrome';
+const name = process.env.VOXEL_BROWSER || 'chromium';
 const report = { browser: name, errors: [], layouts: [] };
 let server, browser;
 try {
-  server = await createServer({ server: { host: '127.0.0.1', port: 0, open: false } }); await server.listen();
-  browser = await (name === 'webkit' ? webkit : chromium).launch({ headless: false, ...(name === 'webkit' ? {} : { channel: name }) });
+  server = await createServer({ server: { hmr: false, host: '127.0.0.1', port: 0, open: false } }); await server.listen();
+  browser = await (name === 'webkit' ? webkit : chromium).launch({ headless: true, ...(name === 'webkit' ? {} : { channel: name, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] }) });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
   page.setDefaultTimeout(30000);
   page.on('pageerror', e => report.errors.push(e.message));

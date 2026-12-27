@@ -19,7 +19,7 @@ export function createPackedChunkWriter(sampleColor) {
       let uniform = true;
       scan: for (let y = 0; y < h; y++) {
         p[v] = j + y;
-        for (let x = 0; x < w; x++) {
+        for (let x = y === 0 ? 1 : 0; x < w; x++) {
           p[u] = i + x;
           if ((sampleColor(p[0], p[1], p[2]) & 0xffffff) !== color) { uniform = false; break scan; }
         }

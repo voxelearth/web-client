@@ -1,3 +1,4 @@
+import { SparseHits } from './sparse-hits.js';
 import { createVoxelTextureSampler } from './voxel-texture-sampler.js';
 import { batchPackedVoxelChunks } from './packed-voxel-batching.js';
 /* voxelizer.worker.js (REPLACEMENT) */
@@ -234,66 +235,25 @@ function nowMs() {
     return Date.now();
 }
 
-class VoxelHitStore {
-    constructor(total, mode = 'auto') {
-        const useDense = mode === 'dense' || (mode !== 'sparse' && total <= DENSE_HIT_STORE_MAX_VOXELS);
-        this.mode = useDense ? 'dense' : 'sparse';
-        this.size = 0;
+function createHitStore(total, mode) {
+    if (mode === 'sparse' || (mode !== 'dense' && total > DENSE_HIT_STORE_MAX_VOXELS)) return new SparseHits();
+    return new DenseHits(total);
+}
 
-        if (useDense) {
-            this.triangles = new Int32Array(total);
-            this.triangles.fill(-1);
-            this.distances = new Float32Array(total);
-            this.distances.fill(Infinity);
-        } else {
-            this.map = new Map();
-        }
+class DenseHits {
+    constructor(total) {
+        this.mode = 'dense';
+        this.size = 0;
+        this.triangles = new Int32Array(total).fill(-1);
+        this.distances = new Float32Array(total).fill(Infinity);
     }
 
     setIfCloser(index, tri, dist2) {
-        if (this.mode === 'dense') {
-            if (this.triangles[index] === -1) {
-                this.triangles[index] = tri;
-                this.distances[index] = dist2;
-                this.size += 1;
-                return true;
-            }
-            if (dist2 < this.distances[index]) {
-                this.triangles[index] = tri;
-                this.distances[index] = dist2;
-                return true;
-            }
-            return false;
-        }
-
-        const prev = this.map.get(index);
-        if (!prev) {
-            this.map.set(index, { tri, dist2 });
-            this.size += 1;
-            return true;
-        }
-        if (dist2 < prev.dist2) {
-            prev.tri = tri;
-            prev.dist2 = dist2;
-            return true;
-        }
-        return false;
-    }
-
-    forEach(callback) {
-        if (this.mode === 'dense') {
-            const { triangles, distances } = this;
-            for (let i = 0; i < triangles.length; i++) {
-                const tri = triangles[i];
-                if (tri === -1) continue;
-                callback(i, tri, distances[i]);
-            }
-            return;
-        }
-
-        for (const [index, hit] of this.map.entries()) {
-            callback(index, hit.tri, hit.dist2);
-        }
+        if (this.triangles[index] === -1) this.size++;
+        else if (!(dist2 < this.distances[index])) return false;
+        this.triangles[index] = tri;
+        this.distances[index] = dist2;
+        return true;
     }
 }
 
@@ -919,6 +879,7 @@ export class WorkerVoxelizer {
             );
             this.#configureGridFromBox(this.bbox, maxGrid, false);
 
+            this.progress?.('Rasterizing terrain', .08);
             // Choose rasterization method
             const rasterStartedAt = nowMs();
             if (this.method === '3d-sat') {
@@ -1017,7 +978,7 @@ export class WorkerVoxelizer {
         const NZ = this.grid.z | 0;
         const total = Math.max(0, NX * NY * NZ);
         const accumulateStartedAt = nowMs();
-        const voxelHits = new VoxelHitStore(total, hitStoreMode);
+        const voxelHits = createHitStore(total, hitStoreMode);
 
         for (const tile of rasterTiles) {
             const ox = tile?.ox | 0;
@@ -1133,7 +1094,7 @@ export class WorkerVoxelizer {
         const NY = this.grid.y | 0;
         const NZ = this.grid.z | 0;
         const total = NX * NY * NZ;
-        const voxelHits = new VoxelHitStore(total, this.hitStoreMode);
+        const voxelHits = createHitStore(total, this.hitStoreMode);
         const triangleCount = (this.indices.length / 3) | 0;
 
         if (!triangleCount || !this.positions.length) {
@@ -1272,9 +1233,7 @@ export class WorkerVoxelizer {
         const NY = this.grid.y | 0;
         const NZ = this.grid.z | 0;
         const total = NX * NY * NZ;
-        const useDense = this.hitStoreMode === 'dense'
-            || (this.hitStoreMode !== 'sparse' && total <= DENSE_HIT_STORE_MAX_VOXELS);
-
+        if (total > 0xffffffff) throw new RangeError('Grid exceeds WASM 32-bit indexing');
         const rasterStartedAt = nowMs();
         const packedHits = rasterize_mesh_2d5_packed(
             this.positions,
@@ -1290,31 +1249,8 @@ export class WorkerVoxelizer {
         );
         const rasterMs = nowMs() - rasterStartedAt;
 
-        let voxelHits;
-        if (useDense) {
-            const triangles = new Int32Array(total);
-            triangles.fill(-1);
-            for (let i = 0; i < packedHits.length; i += 2) {
-                triangles[packedHits[i]] = packedHits[i + 1];
-            }
-            voxelHits = {
-                mode: 'dense',
-                size: packedHits.length / 2,
-                triangles,
-                distances: null,
-            };
-        } else {
-            const map = new Map();
-            for (let i = 0; i < packedHits.length; i += 2) {
-                map.set(packedHits[i], { tri: packedHits[i + 1], dist2: 0 });
-            }
-            voxelHits = {
-                mode: 'sparse',
-                size: map.size,
-                map,
-            };
-        }
-
+        // WASM already resolves collisions and returns unique index/triangle pairs.
+        const voxelHits = { mode: 'packed', size: packedHits.length / 2, packedHits };
         this.filledVoxelCount = packedHits.length / 2;
         this._rasterResult = { NX, NY, NZ, voxelHits, filledCount: this.filledVoxelCount };
         return { rasterMs, wasmCalls: 1, batchCount: 1 };
@@ -2135,7 +2071,7 @@ export class WorkerVoxelizer {
         const NX = this.grid.x | 0, NY = this.grid.y | 0, NZ = this.grid.z | 0;
         const total = NX * NY * NZ;
 
-        const voxelHits = new VoxelHitStore(total, this.hitStoreMode);
+        const voxelHits = createHitStore(total, this.hitStoreMode);
 
         // Helpers
         const index1D = (x,y,z) => x + NX * (y + NY * z);
@@ -2159,6 +2095,7 @@ export class WorkerVoxelizer {
         // For each triangle
         const triCount = (this.indices.length / 3) | 0;
         for (let t = 0; t < triCount; t++) {
+            if ((t & 4095) === 0) this.progress?.('Rasterizing terrain', .08 + .32 * t / triCount);
             const i0 = this.indices[t*3+0], i1 = this.indices[t*3+1], i2 = this.indices[t*3+2];
 
             // Fetch vertices in voxel space
@@ -2300,7 +2237,7 @@ export class WorkerVoxelizer {
         const NX = this.grid.x | 0, NY = this.grid.y | 0, NZ = this.grid.z | 0;
         const total = NX * NY * NZ;
         const index1D = (x,y,z) => x + NX * (y + NY * z);
-        const voxelHits = new VoxelHitStore(total, this.hitStoreMode);
+        const voxelHits = createHitStore(total, this.hitStoreMode);
 
         const v0 = new THREE.Vector3(), v1 = new THREE.Vector3(), v2 = new THREE.Vector3();
         const triBox = new THREE.Box3();
@@ -2413,6 +2350,9 @@ export class WorkerVoxelizer {
       const center = new THREE.Vector3();
       const triangle = new THREE.Triangle();
       const closestPoint = new THREE.Vector3();
+      // Resolve the texture identity once per material, outside the hit loop.
+      const albedoSamplers = this.materials.map(mat => mat?.map && getSampler(mat.map, this.imageDatas));
+      const emissiveSamplers = this.materials.map(mat => mat?.emissiveMap && getSampler(mat.emissiveMap, this.imageDatas));
       const flatMaterialCache = this.materials.map((mat) => {
         if (!mat || mat.map || mat.emissiveMap) return null;
         let r = mat.color ? mat.color.r : 1;
@@ -2445,7 +2385,17 @@ export class WorkerVoxelizer {
         return { geometries: [] };
       }
 
+      // Each raster hit already owns one color. Write the export grid alongside
+      // the preview, avoiding a second 20-byte-per-cell color volume and a
+      // linear -> sRGB -> linear conversion for every occupied voxel.
+      const packedGrid = this.needGrid && this.renderMode === 'packed' && !directInstances;
+      const keepAverages = !packedGrid && (this.needGrid || directInstances);
+      const Index = NX * NY * NZ > 0xffffffff ? Float64Array : Uint32Array;
+      const indices = packedGrid ? new Index(voxelHits.size) : null;
+      const colors = packedGrid ? new Uint32Array(voxelHits.size) : null;
+      let at = 0;
       const processVoxelHit = (lin, triId) => {
+        if (packedGrid && !(at & 16383)) this.progress?.('Sampling voxel colors', .4 + .32 * at / voxelHits.size);
         const gx = lin % NX;
         const gy = ((lin / NX) | 0) % NY;
         const gz = (lin / (NX*NY)) | 0;
@@ -2453,7 +2403,8 @@ export class WorkerVoxelizer {
         const triMatIdx = this.triMats[triId] ?? 0;
         const flatInfo = flatMaterialCache[triMatIdx];
         if (flatInfo) {
-          if (this.needGrid || directInstances) colorStore.accumulate(gx, gy, gz, flatInfo.rr, flatInfo.gg, flatInfo.bb, 1);
+          if (packedGrid) { indices[at] = lin; colors[at++] = flatInfo.paletteId; }
+          if (keepAverages) colorStore.accumulate(gx, gy, gz, flatInfo.rr, flatInfo.gg, flatInfo.bb, 1);
           paletteStore.set(gx, gy, gz, flatInfo.paletteId);
           return;
         }
@@ -2508,8 +2459,9 @@ export class WorkerVoxelizer {
         
         let coverage = 1.0;
         if (mat && mat.map) {
-            const albedo = sampleAlbedoLinear(mat, uvp, this.imageDatas)
-                        || sampleAlbedoNeighborhood(mat, uvp, this.imageDatas);
+            const sample = albedoSamplers[triMatIdx]?.(uvp);
+            const albedo = sample && sample[3] > ALPHA_EPS
+              ? sample : sampleAlbedoNeighborhood(mat, uvp, this.imageDatas);
             if (albedo) {
                 r *= albedo[0]; g *= albedo[1]; b *= albedo[2];
                 coverage = Math.max(ALPHA_EPS, Math.min(1, albedo[3] ?? 1));
@@ -2520,7 +2472,7 @@ export class WorkerVoxelizer {
         // emissive add (after albedo)
         if (mat && mat.emissive) { r += mat.emissive.r; g += mat.emissive.g; b += mat.emissive.b; }
         if (mat && mat.emissiveMap) {
-          const eSamp = getSampler(mat.emissiveMap, this.imageDatas);
+          const eSamp = emissiveSamplers[triMatIdx];
           if (eSamp) {
             const ec = eSamp(uvp, true);
             r += ec[0]; g += ec[1]; b += ec[2];
@@ -2534,14 +2486,19 @@ export class WorkerVoxelizer {
 
         // Preview geometry uses linear bytes directly. Retain sRGB averages
         // only when export/atlas assignment or legacy cubes actually need them.
-        if (this.needGrid || directInstances) {
+        if (keepAverages) {
           const rr = Math.min(1, Math.max(0, linToSRGB(r)));
           const gg = Math.min(1, Math.max(0, linToSRGB(g)));
           const bb = Math.min(1, Math.max(0, linToSRGB(b)));
           colorStore.accumulate(gx, gy, gz, rr, gg, bb, coverage);
         }
         if (exactColors) {
-          paletteStore.set(gx, gy, gz, packColor(r, g, b));
+          const rgba = packColor(r, g, b);
+          if (packedGrid) {
+            indices[at] = lin;
+            colors[at++] = (rgba & 0xffffff) | (Math.round(coverage * 255) << 24);
+          }
+          paletteStore.set(gx, gy, gz, rgba);
           return;
         }
 
@@ -2556,7 +2513,10 @@ export class WorkerVoxelizer {
         paletteStore.set(gx, gy, gz, best + 1); // store +1 to distinguish 0 = empty
       };
 
-      if (voxelHits.mode === 'dense') {
+      if (voxelHits.packedHits) {
+        const hits = voxelHits.packedHits;
+        for (let i = 0; i < hits.length; i += 2) processVoxelHit(hits[i], hits[i + 1]);
+      } else if (voxelHits.mode === 'dense') {
         const triangles = voxelHits.triangles;
         for (let lin = 0; lin < triangles.length; lin++) {
           const triId = triangles[lin];
@@ -2564,9 +2524,7 @@ export class WorkerVoxelizer {
           processVoxelHit(lin, triId);
         }
       } else {
-        for (const [lin, hit] of voxelHits.map.entries()) {
-          processVoxelHit(lin, hit.tri);
-        }
+        voxelHits.forEach(processVoxelHit);
       }
 
       if (directInstances) {
@@ -2577,12 +2535,15 @@ export class WorkerVoxelizer {
         };
       }
 
-      this._colorStore = colorStore;
+      if (packedGrid) this._packedGrid = { indices: indices.subarray(0, at), colors: colors.subarray(0, at) };
+      else this._colorStore = colorStore;
+      this._rasterResult.voxelHits = { mode: voxelHits.mode };
       return meshVoxelChunks(paletteStore, {
         origin: [this.bbox.min.x, this.bbox.min.y, this.bbox.min.z],
         voxelSize: this.voxelSize,
         paletteColors8: exactColors ? null : paletteColors8,
         packed: this.renderMode === 'packed',
+        onChunk: this.progress ? (i, n) => this.progress('Meshing terrain', .72 + .26 * i / n) : null,
       });
     }
 
@@ -2800,6 +2761,11 @@ export class WorkerVoxelizer {
             }
         };
 
+        if (this._packedGrid) {
+            const sparse = this._packedGrid;
+            this._packedGrid = null;
+            return { ...base, colorSpace: 'linear', blockMatching: 'packed', sparse };
+        }
         if (this._colorStore) {
             if (this.renderMode === 'packed') {
                 base.colorSpace = 'linear';
@@ -2863,6 +2829,16 @@ if (typeof self !== 'undefined') {
             } = event.data;
 
             const voxelizer = new WorkerVoxelizer();
+            if (event.data.progress) {
+                let last = -Infinity, stage;
+                voxelizer.progress = (message, fraction) => {
+                    const now = nowMs();
+                    if (stage === message && now - last < 60) return;
+                    stage = message;
+                    last = now;
+                    self.postMessage({ status: 'progress', message, fraction });
+                };
+            }
             let result;
             if (task === 'webgpu-postprocess') {
                 result = await voxelizer.initWebGpuPostprocess({

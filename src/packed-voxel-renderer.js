@@ -61,10 +61,11 @@ void main() {
     float sign = (faceDirection & 1u) != 0u ? 1.0 : -1.0;
     vec2 uv = axis == 0u ? vec2(sign * faceUV.y, faceUV.x)
       : axis == 1u ? vec2(faceUV.y, sign * faceUV.x) : vec2(sign * faceUV.x, faceUV.y);
-    // Repeat the 16x16 texture per voxel, with half-texel guards at atlas edges.
+    // Resolve the nearest texel before adding the atlas offset. Using a
+    // normalized coordinate at atlas scale loses precision on some GPUs.
     vec2 size = vec2(textureSize(blockAtlas, 0));
-    vec2 pixel = clamp(fract(uv) * rect.zw * size, vec2(0.5), rect.zw * size - vec2(0.5));
-    color = texture(blockAtlas, rect.xy + pixel / size).rgb;
+    ivec2 pixel = ivec2(floor(fract(uv) * round(rect.zw * size)));
+    color = texelFetch(blockAtlas, ivec2(round(rect.xy * size)) + pixel, 0).rgb;
   }
   outputColor = linearToOutputTexel(vec4(color, 1.0));
 }`;

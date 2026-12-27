@@ -4,9 +4,9 @@ import { GLTFLoader }   from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader }  from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { KTX2Loader }   from 'three/examples/jsm/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { writeTileGlb } from './tile-glb.js';
 import { loadGltfBatch } from './loadGltfBatch.js';
-import { VoxelExportSession, makeExportGroup, downloadExport } from './voxel-export.js';
+import { VoxelExportSession, downloadExport } from './voxel-export.js';
 import { getPackedBlockResources, getMinecraftBrightnessBias } from './assignToBlocksForGLB.js';
 import { setPackedVoxelTextures } from './packed-voxel-renderer.js';
 import { renderPixelRatio } from './mobile-ui.js';
@@ -63,7 +63,10 @@ export class SingleSceneViewer {
 	this._debugHelpers = [];
 	this.gltfLoader = this._makeGLTFLoader(renderer);
 
-		this.render();
+		this._invalidate = () => this.render();
+		controls.addEventListener('change', this._invalidate);
+		document.addEventListener('visibilitychange', this._invalidate);
+		renderer.domElement.addEventListener('webglcontextrestored', this._invalidate);
 		this.resizeCanvas();
 	}
 
@@ -76,16 +79,17 @@ export class SingleSceneViewer {
 		loader.setDRACOLoader(draco);
 		loader.setKTX2Loader(ktx2);
 		loader.setMeshoptDecoder(MeshoptDecoder);
-		// Enable three.js in-memory cache to short-circuit duplicate GLB / texture fetches this session
-		THREE.Cache.enabled = true;
 		return loader;
 	}
 
+	// OrbitControls has no damping. Coalesce interaction events into one frame
+	// and leave the last frame on screen while exporting or reading the UI.
 	render() {
-		if (this.destroyed) return;
-		const { renderer, camera, scene } = this;
-		this._animationFrame = requestAnimationFrame(() => this.render());
-		if (!document.hidden) renderer.render(scene, camera);
+		if (this.destroyed || document.hidden || this._animationFrame != null) return;
+		this._animationFrame = requestAnimationFrame(() => {
+			this._animationFrame = null;
+			if (!this.destroyed && !document.hidden) this.renderer.render(this.scene, this.camera);
+		});
 	}
 
 	resizeCanvas() {
@@ -94,6 +98,7 @@ export class SingleSceneViewer {
 		camera.updateProjectionMatrix();
 		renderer.setSize(window.innerWidth, window.innerHeight);
 		renderer.setPixelRatio(renderPixelRatio());
+		this.render();
 	}
 
 	async loadGLTFTiles(urlArray, logFn) {
@@ -114,9 +119,9 @@ export class SingleSceneViewer {
 			urls: urlArray,
 			concurrency: matchMedia('(pointer: coarse)').matches ? 3 : 8,
 			loadOne: (url) => new Promise((res, rej) => this.gltfLoader.load(url, res, undefined, rej)),
-			onProgress: ({ index, total, loaded, ok, error }) => {
-				if (ok) logFn?.(`Fetched glTF ${loaded}/${total} (parallel x${Math.min(8, total)})`);
-				else logFn?.(`Skipped glTF ${index + 1}/${total} (${error?.message ?? 'load error'})`);
+			onProgress: ({ total, loaded, failed }) => {
+				if (this.destroyed || this._loadVersion !== version) return;
+				logFn?.(`Fetched glTF ${loaded + failed}/${total}`, (loaded + failed) / total);
 			},
 		});
 		if (this.destroyed || this._loadVersion !== version) {
@@ -184,6 +189,7 @@ export class SingleSceneViewer {
 
 				// Frame the camera on the stitched model so it’s visible immediately
 				this._frame(tilesContainer);
+				this.render();
 	}
 
 	_frame(object3D) {
@@ -200,26 +206,28 @@ export class SingleSceneViewer {
 		controls.update();
 	}
 
-	async generateCombineGltf() {
-		const bytes = await this.exportGlb();
-		downloadExport(bytes, 'combined_3d_tiles.glb');
+	async generateCombineGltf(onProgress) {
+		const bytes = await this.exportGlb(onProgress, true);
+		downloadExport(bytes, bytes.type === 'application/zip' ? 'combined_3d_tiles.zip' : 'combined_3d_tiles.glb');
+		return bytes.type;
 	}
 
-	async exportGlb() {
+	async exportGlb(onProgress, asBlob = false) {
 		const mesh = this.voxelMeshes?.[0];
-		let input = this.tilesContainer, temporary;
-		try {
-			if (mesh?.visible && this.voxelizer?._voxelGrid) {
-				const surface = await this.exportSession.run(this.voxelizer._voxelGrid,
-					mesh.userData.__mcApplied ? 'surface-blocks' : 'surface-color');
-				temporary = await makeExportGroup(surface);
-				mesh.updateWorldMatrix(true, false);
-				temporary.applyMatrix4(mesh.matrixWorld);
-				input = temporary;
-			}
-			if (!input) throw new Error('No scene to export');
-			return await new GLTFExporter().parseAsync(input, { binary: true, onlyVisible: true, maxTextureSize: 4096 });
-		} finally { temporary?.userData.disposeExport?.(); }
+		if (mesh?.visible && this.voxelizer?._voxelGrid) {
+			mesh.updateWorldMatrix(true, false);
+			const blob = await this.exportSession.run(this.voxelizer._voxelGrid,
+				mesh.userData.__mcApplied ? 'glb-blocks' : 'glb-color', onProgress, mesh.matrixWorld.toArray());
+			// Downloads can use the worker's Blob directly. Keep the existing
+			// ArrayBuffer API for callers parsing the exported model in memory.
+			return asBlob ? blob : blob.arrayBuffer();
+		}
+		if (!this.tilesContainer) throw new Error('No scene to export');
+		const generation = this.exportSession.generation;
+		const blob = await writeTileGlb(this.tilesContainer, onProgress, () => {
+			if (this.destroyed || this.exportSession.generation !== generation) throw new Error('Export canceled');
+		});
+		return asBlob ? blob : blob.arrayBuffer();
 	}
 
 	async setMinecraftEnabled(enabled) {
@@ -235,9 +243,12 @@ export class SingleSceneViewer {
 			previous?.lookup.dispose();
 		}
 		for (const mesh of this.voxelMeshes) setPackedVoxelTextures(mesh, this._blockResources, this._mcEnabled);
+		this.render();
 	}
 
 	clearContent() {
+		this.render();
+		this._sourceInfo = null; this._sourceContainer = null;
 		const materials = new Set(), textures = new Set();
 		this.tilesContainer?.traverse(node => {
 			node.geometry?.dispose();
@@ -256,6 +267,9 @@ export class SingleSceneViewer {
 		this.destroyed = true;
 		cancelAnimationFrame(this._animationFrame);
 		window.removeEventListener('resize', this._resize);
+		this.controls.removeEventListener('change', this._invalidate);
+		document.removeEventListener('visibilitychange', this._invalidate);
+		this.renderer.domElement.removeEventListener('webglcontextrestored', this._invalidate);
 		this.controls.dispose(); this._voxelController?.terminate();
 		this.exportSession.dispose(); this._clearDebugHelpers();
 		this.clearContent(); this._blockResources?.lookup.dispose();
@@ -268,6 +282,7 @@ export class SingleSceneViewer {
 
 	// ───────────────────── Debug Tiles helpers ─────────────────────
 	setDebugTiles(on) {
+		this.render();
 		this._debugTilesOn = !!on;
 		if (this._debugTilesOn) this._ensureDebugHelpers();
 		else                    this._clearDebugHelpers();

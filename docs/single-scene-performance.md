@@ -13,10 +13,36 @@ the preview geometry and switch the shared shader lookup.
 A dedicated export worker caches the voxel grid and block assignment across
 formats. GLB exports build an export-only greedy surface with hidden faces
 removed. Textured surfaces use repeating block textures and merge compatible
-faces. Conventional geometry is created only when needed for GLTFExporter.
-The Structure NBT writer writes blocks directly into its byte buffer, avoiding
-per-block intermediate JavaScript objects. All four Minecraft formats run in
-the export worker. Existing export confirmation controls remain enforced.
+faces. Voxel exports write GLB batches directly. Oversized scenes download as a ZIP64
+archive of GLB parts that share a coordinate system.
+All four Minecraft formats run in the export worker. Existing export
+confirmation controls remain enforced.
+
+### Large Minecraft exports
+
+Block matching chooses a dense or sparse palette grid by storage cost. For
+most terrain the extra storage is six bytes per occupied voxel, with no fixed
+16 or 50 million cell limit. Structure NBT writes 16,384 blocks per batch.
+Sponge and MCEdit schematics include air, so these formats take longer for
+wide, thin captures. Their writers bucket occupied positions by output slab,
+then stream at most 1,048,576 cells at a time through gzip. MCFunction emits
+8,192 commands per text batch. The completed file still needs browser storage.
+Minecraft and import tools can impose smaller placement or command limits.
+
+If a schematic exceeds 32,767 blocks on any axis or its NBT byte array would
+exceed 2,147,483,647 bytes, the download is a ZIP of nonempty tiles. Each
+tile has at most 512 blocks per side. Add the coordinates in its filename
+to the original placement origin. For example, place `x512_y4_z0.schem`
+512 blocks east and four blocks above that origin. The archive uses ZIP64.
+Choose modern Sponge `.schem` to preserve newer blocks. Legacy `.schematic`
+substitutes stone for blocks with no historical ID.
+
+Run `node scripts/benchmark-export.mjs` to exercise all four formats on a
+synthetic two-color grid of 895 × 96 × 895 cells with 1,453,800 occupied.
+The benchmark times block matching separately and includes compression for
+each binary writer. It excludes network, voxelization and disk download time.
+
+### Tile loading
 
 Tileset discovery traverses independent branches concurrently, with one bounded
 network queue and duplicate suppression. Mobile capture uses three concurrent
@@ -96,23 +122,40 @@ an empty location. This follows the root/child URL distinction in
 Single Scene has its own Options button because the mobile footer is hidden.
 Zoom, tilt and compass controls now act on the visible viewer. Browser regression
 tests tap the Options and texture controls and verify actual camera movement.
-The live capture test now uses the default 500 m radius, SSE 20 and density 64,
+The live capture test uses a 520 m radius, SSE 20 and density 256,
 captures twice, and rejects HTTP failures even if an automatic retry succeeds.
 Run `node scripts/test-single-scene-session.mjs` for isolated session regression
 checks, and set `VOXEL_BROWSER=webkit` for the WebKit live capture profile.
 
+## High-density previews
+
+The rasterizer stores sparse hits in independently growing hash pages. It
+writes linear color bytes and cell coordinates directly into the export
+grid. The mesher uses bit masks for face visibility and splits large
+draws into bounded batches. Single Scene schedules a frame after camera,
+material, scene or viewport changes and stops drawing when idle.
+
+## Browser regression checks
+
+Run `npm run test:live` for the Paris preview. Set `VOXEL_CAPTURES=1` for a
+single capture. This preview test does not export Google tiles. The separate
+`npm run test:open-terrain` fetches live USGS 3DEP elevation data, builds
+georeferenced GLB tiles for Twin Peaks, San Francisco, and checks the rendered
+image and all seven download paths using the production bundle. Both tests
+use the same radius, SSE and density. They require network access.
+
+
+Run `npm run test:large-exports` to encode all six voxel export variants
+on 1,453,800 procedural samples in a 895 × 96 × 895 grid. It checks file
+signatures, progress, cancellation, retry and retained preview buffers.
+`npm run test:single-scene` also reloads GLBs, checks six views of a rotated
+model and saves a download. `npm run test:progress` checks the responsive UI.
+
 ## Remaining limits
 
-The export worker receives one copy of the retained sparse grid. Minecraft
-formats currently use a cropped dense block volume, capped at 16 million cells
-on coarse-pointer devices and 50 million on desktop. This bounds one allocation,
-not total application memory. Input geometry, decoded images and format output
-buffers also consume memory. A sparse scene with a very large bounding volume
-can hit this limit despite having relatively few occupied cells.
-
-Image decoding, Three.js geometry attachment and final GLTF binary serialization
-still involve the main thread. A colorful GLB can be much larger than its packed
-preview because conventional GLB surfaces cannot use the custom preview shader.
-Large exports can therefore still pause or exhaust a phone's memory. Physical
-phone profiling and additional streaming serialization are needed before making
-claims about seamless million-voxel export or high-resolution mobile rendering.
+The worker retains one grid copy for repeated exports. Browser storage, memory,
+and downstream import limits still apply. Voxel GLB batches split at about
+4 GiB. Original imagery uses Three.js on the main thread and batches visible
+tiles at an estimated 512 MiB of decoded data. One unusually large source
+tile can exceed browser memory. Split GLBs share the same coordinate system.
+Physical phone performance will vary with the scene and available memory.

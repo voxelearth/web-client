@@ -154,6 +154,7 @@ export function serializeModel(model, { preRotateYDeg = 0, cache = true } = {}) 
     const g          = o.geometry;
     const attributes = {};
     for (const [name, attr] of Object.entries(g.attributes)) {
+      if (name !== "position" && name !== "uv") continue;
       // GLTF may interleave attributes or normalize integer UVs/colors. Workers
       // consume tightly packed numeric values, not GPU attribute metadata.
       let clone;
@@ -540,6 +541,10 @@ function createSharedWebGpuWorkerSlot(index) {
 function attachSharedWebGpuWorkerHandlers(pool, slot) {
   slot.worker.onmessage = (e) => {
     const job = slot.current;
+    if (e.data?.status === 'progress') {
+      job?.onProgress?.(e.data.message, e.data.fraction);
+      return;
+    }
     slot.current = null;
     slot.busy = false;
     if (!job) return;
@@ -648,13 +653,13 @@ function pumpSharedWebGpuWorkerQueue() {
   }
 }
 
-function enqueueSharedWebGpuWorkerJob({ payload, transfers, onStart, serializeStartedAt, mainThreadPolicy }) {
+function enqueueSharedWebGpuWorkerJob({ payload, transfers, onStart, onProgress, serializeStartedAt, mainThreadPolicy }) {
   const pool = getSharedWebGpuWorkerPool();
   return new Promise((resolve, reject) => {
     const job = {
       payload,
       transfers,
-      onStart,
+      onStart, onProgress,
       serializeStartedAt,
       mainThreadPolicy,
       workerPostedAt: 0,
@@ -692,7 +697,7 @@ function enqueueSharedWebGpuWorkerJob({ payload, transfers, onStart, serializeSt
   });
 }
 
-function voxelizeModelWithWorker({ model, serializedModel = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, preRotateYDeg = 0, mainThreadPolicy = null }) {
+function voxelizeModelWithWorker({ model, serializedModel = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
   return new Promise((resolve, reject) => {
     const serializeStartedAt = nowMs();
     const payload = serializedModel ?? serializeModel(model, { preRotateYDeg });
@@ -708,20 +713,20 @@ function voxelizeModelWithWorker({ model, serializedModel = null, resolution = 2
     // Reuse workers for JS/WASM as well as WebGPU: repeated LOD builds keep
     // their module/JIT/WASM startup warm and share one cancellable queue.
     enqueueSharedWebGpuWorkerJob({
-        payload: { modelData: payload, resolution, needGrid, method, renderMode },
+        payload: { modelData: payload, resolution, needGrid, method, renderMode, progress: !!onProgress },
         transfers,
-        onStart,
+        onStart, onProgress,
         serializeStartedAt,
         mainThreadPolicy,
     }).then(resolve, reject);
   });
 }
 
-async function voxelizeModelWithWebGpu({ model, renderer, resolution = 200, needGrid = false, method = 'webgpu', renderMode = 'mesh', onStart, preRotateYDeg = 0, mainThreadPolicy = null }) {
+async function voxelizeModelWithWebGpu({ model, renderer, resolution = 200, needGrid = false, method = 'webgpu', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
   const serializedModel = serializeModel(model, { preRotateYDeg });
   const { useWebGpu, analysis } = shouldUseWebGpuForSerializedModel(serializedModel, resolution);
   const dispatchMethod = useWebGpu ? 'webgpu' : '2.5d-scan';
-  const dispatchRenderMode = needGrid ? 'mesh' : renderMode;
+  const dispatchRenderMode = renderMode;
 
   const result = await voxelizeModelWithWorker({
     model,
@@ -730,7 +735,7 @@ async function voxelizeModelWithWebGpu({ model, renderer, resolution = 200, need
     needGrid,
     method: dispatchMethod,
     renderMode: dispatchRenderMode,
-    onStart,
+    onStart, onProgress,
     preRotateYDeg,
     mainThreadPolicy,
   });
@@ -756,7 +761,7 @@ async function voxelizeModelWithWebGpu({ model, renderer, resolution = 200, need
   };
 }
 
-export async function voxelizeModel({ model, renderer = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, preRotateYDeg = 0, mainThreadPolicy = null }) {
+export async function voxelizeModel({ model, renderer = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
   // Packed shaders target WebGL2; Three's WebGPU renderer needs conventional
   // geometry. Export grids can accompany either representation.
   if (renderMode === 'packed' && renderer?.isWebGPURenderer) {
@@ -764,7 +769,7 @@ export async function voxelizeModel({ model, renderer = null, resolution = 200, 
   }
   if (method === 'webgpu') {
     try {
-      return await voxelizeModelWithWebGpu({ model, renderer, resolution, needGrid, method, renderMode, onStart, preRotateYDeg, mainThreadPolicy });
+      return await voxelizeModelWithWebGpu({ model, renderer, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy });
     } catch (error) {
       if (isVoxelizationCancellationError(error)) {
         throw error;
@@ -774,8 +779,8 @@ export async function voxelizeModel({ model, renderer = null, resolution = 200, 
         resolution,
         needGrid,
         method: '2.5d-scan',
-        renderMode: needGrid ? 'mesh' : renderMode,
-        onStart,
+        renderMode: renderMode,
+        onStart, onProgress,
         preRotateYDeg,
         mainThreadPolicy,
       });
@@ -793,5 +798,5 @@ export async function voxelizeModel({ model, renderer = null, resolution = 200, 
     }
   }
 
-  return voxelizeModelWithWorker({ model, resolution, needGrid, method, renderMode, onStart, preRotateYDeg, mainThreadPolicy });
+  return voxelizeModelWithWorker({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy });
 }

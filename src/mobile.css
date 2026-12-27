@@ -1,27 +1,40 @@
-body > canvas { touch-action: none; }
-#single-scene-panel-toggle { display: none; }
-#single-scene-panel input, #single-scene-panel select { min-width: 0; }
-#single-scene-panel .single-scene-scroll { overscroll-behavior: contain; }
 @media (max-width: 768px), (pointer: coarse) {
   button, select, input:not([type="checkbox"]):not([type="radio"]), label:has(input[type="checkbox"]) { min-height: 44px; }
   input:not([type="range"]):not([type="checkbox"]), select { font-size: 16px !important; }
+  .mobile-button, #camera-controls button { min-width: 44px; }
+  .mobile-safe { padding-bottom: env(safe-area-inset-bottom); }
+  .mobile-compact { padding: 12px; }
+  #suggestions, #search-results, #settings-menu, #voxel-methods-menu { bottom: calc(126px + env(safe-area-inset-bottom)); }
+  #model-picker-btn { min-width: 0; min-height: 44px; }
+  #model-picker-btn .text-xs { display: none; }
+  #open-scene { padding: 8px 10px; font-size: 12px; }
+  #status-chip { bottom: auto; top: 72px; left: 8px; right: auto; }
   #single-scene-panel {
     left: max(8px, env(safe-area-inset-left)); right: max(8px, env(safe-area-inset-right));
     top: auto; bottom: max(8px, env(safe-area-inset-bottom)); width: auto;
+    max-height: min(58dvh, calc(100dvh - 84px - env(safe-area-inset-bottom)));
   }
-  #single-scene-panel .single-scene-scroll { max-height: 58dvh; padding: 12px; }
-  #single-scene-panel .single-scene-heading { position: sticky; top: -12px; padding: 8px 0; z-index: 5; background: #20282d; }
-  #single-scene-panel-toggle { display: block; flex: none; padding: 0 10px; font-size: 12px; white-space: nowrap; border-radius: 8px; background: #ffffff18; }
-  #single-scene-panel.is-collapsed .single-scene-heading ~ * { display: none; }
-  #single-scene-panel.is-collapsed .single-scene-heading { margin: 0; }
-  body.single-scene-active footer, body.single-scene-active #suggestions { display: none; }
-  body.single-scene-active #camera-mode-btn { display: none; }
-  body.single-scene-active #settings-menu, body.single-scene-active #voxel-methods-menu { bottom: max(8px, env(safe-area-inset-bottom)); }
-  .glass { backdrop-filter: blur(8px); }
-  #settings-menu > div > div, #voxel-methods-menu > div > div { max-height: 70dvh; overflow-y: auto; overscroll-behavior: contain; }
-  #model-picker-menu { max-width: calc(100vw - 24px); max-height: 70dvh; overflow-y: auto; }
+  .single-scene-heading { padding-block: 6px; }
+  #single-scene-panel-toggle { flex: none; white-space: nowrap; }
+  .single-scene-active #settings-menu, .single-scene-active #voxel-methods-menu { bottom: max(8px, env(safe-area-inset-bottom)); }
+  #settings-menu .glass, #voxel-methods-menu .glass { max-height: min(70dvh, calc(100dvh - 110px - env(safe-area-inset-bottom))); }
+  .single-scene-active footer { top: 68px; bottom: auto; }
+  .single-scene-active #composer-hint { margin: 0; }
+  #camera-controls { max-height: calc(100dvh - 30px); overflow-y: auto; scrollbar-width: none; }
 }
-@media (max-height: 500px) and (pointer: coarse) {
-  #single-scene-panel { right: auto; width: min(360px, 55vw); }
-  #single-scene-panel .single-scene-scroll { max-height: 68dvh; }
+@media (max-width: 399px) {
+  #open-scene { padding: 8px; }
+  #open-scene [data-icon] { display: none; }
+  #model-picker-btn { padding: 8px; }
+}
+@media (max-width: 355px) {
+  #model-picker-btn [data-icon="public"] { display: none; }
+  #model-picker { gap: 6px; }
+}
+@media (max-height: 600px) and (orientation: landscape) {
+  #single-scene-panel { right: auto; top: auto; bottom: 8px; width: min(360px, 55vw); max-height: calc(100dvh - 82px); }
+  .single-scene-active footer { right: 72px; left: auto; top: 16px; bottom: auto; }
+  #camera-controls { overflow-y: auto; max-height: calc(100dvh - 24px); }
+  #policy-banner { padding-block: 12px; }
+  #policy-banner .glass { max-height: calc(100dvh - 24px); padding: 14px; gap: 8px; }
 }
