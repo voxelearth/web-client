@@ -10,11 +10,14 @@ try {
   browser = await chromium.launch({ headless: true, args: ['--disable-gpu'] });
   const page = await browser.newPage({ hasTouch: true, serviceWorkers: 'block' });
   await page.route('**/fixture', route => route.fulfill({ contentType: 'text/html', body: '<html></html>' }));
+  // Reproduce the cold-start failure when atlas requests are unavailable.
+  await page.route('**/vanilla.atlas', route => route.abort());
+  await page.route('**/vanilla.png', route => route.request().resourceType() === 'image' ? route.abort() : route.continue());
   await page.goto(server.resolvedUrls.local[0] + 'fixture');
   const results = await page.evaluate(async () => {
     const { VoxelExportSession } = await import('/src/voxel-export.js');
     const session = new VoxelExportSession();
-    const count = 1453800, x = 895, y = 96, z = 895;
+    const count = 2784520, x = 1200, y = 96, z = 1200;
     const indices = new Uint32Array(count), colors = new Uint32Array(count);
     for (let i = 0; i < count; i++) {
       const col = i % x, row = Math.floor(i / x) % z;
@@ -32,7 +35,21 @@ try {
     } catch (error) {
       if (error.message !== 'Export canceled') throw error;
     }
-    for (const format of ['nbt', 'schem', 'schematic', 'mcfunction', 'glb-color', 'glb-blocks']) {
+    const startNbt = performance.now(), updates = [];
+    const nbt = await session.run(grid, 'nbt', (_, p) => updates.push(p), matrix, true);
+    const ms = Math.round(performance.now() - startNbt);
+    const header = [...new Uint8Array(await nbt.slice(0, 4).arrayBuffer())];
+    // Check the entire gzip stream without allocating millions of JS objects.
+    const reader = nbt.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.length;
+    }
+    if (bytes < count * 36) throw new Error('Truncated structure');
+    results.nbt = { size: nbt.size, ms, header, progress: updates };
+    for (const format of ['schem', 'schematic', 'mcfunction', 'glb-color', 'glb-blocks']) {
       const start = performance.now(), progress = [];
       const file = await session.run(grid, format, (_, p) => progress.push(p), matrix, true);
       const header = [...new Uint8Array(await file.slice(0, 4).arrayBuffer())];

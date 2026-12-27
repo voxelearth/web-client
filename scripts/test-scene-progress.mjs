@@ -45,6 +45,17 @@ try {
     const bounds = await page.locator('#single-scene-panel').boundingBox();
     assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width && bounds.y + bounds.height <= height);
     assert.ok(await page.locator('#scene-fields').evaluate(el => el.scrollWidth <= el.clientWidth));
+    const options = page.locator('#scene-nav #single-scene-options');
+    await options.click();
+    const popup = page.locator('#settings-menu .glass');
+    await popup.waitFor();
+    const box = await popup.boundingBox();
+    assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height, JSON.stringify(box));
+    if (width > 768) assert.ok(Math.abs(box.x - bounds.x - bounds.width) < 24);
+    assert.equal(await options.getAttribute('aria-expanded'), 'true');
+    await page.keyboard.press('Escape');
+    await popup.waitFor({ state: 'hidden' });
+    assert.equal(await options.getAttribute('aria-expanded'), 'false');
 
   }
   await page.locator('[data-section="scene-export"]').click();

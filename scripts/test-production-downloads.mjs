@@ -16,8 +16,9 @@ try {
   let capture = false;
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
+    if (['/vanilla.atlas','/vanilla.png'].includes(url.pathname)) return route.abort();
     if (url.pathname.endsWith('/root.json')) {
-      const root = capture ? { geometricError: 100, children: Array.from({length:17}, (_,i) => ({content:{uri:i+'.glb'}})) }
+      const root = capture ? { geometricError: 100, children: Array.from({length:48}, (_,i) => ({content:{uri:i+'.glb'}})) }
         : { geometricError: 0, boundingVolume:{sphere:[6378137,0,0,1]}, children:[] };
       return route.fulfill({ headers: { 'access-control-allow-origin':'*' }, json:{asset:{version:'1.1'},geometricError:100,root} });
     }
@@ -45,7 +46,7 @@ try {
   await page.click('.single-scene-res-pill[data-res="256"]');
   await page.waitForFunction(() => window.singleSceneViewer.voxelMeshes[0]?.userData.resolution === 256);
   console.log(await page.locator('#scene-stats').innerText());
-  assert.equal(await page.evaluate(() => window.singleSceneViewer.gltfArray.length), 17);
+  assert.equal(await page.evaluate(() => window.singleSceneViewer.gltfArray.length), 48);
   await page.check('#single-scene-confirm-no-photoreal');
   await page.check('#single-scene-confirm-rights');
   for (const format of ['nbt','schem','schematic','mcfunction','glb']) {

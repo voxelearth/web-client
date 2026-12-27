@@ -31,8 +31,26 @@ export async function collect(chunks, { asBlob, onProgress }, gzip = true) {
       }));
     }
   }
-  const response = new Response(stream);
-  const result = asBlob ? await response.blob() : new Uint8Array(await response.arrayBuffer());
+  // Read compressed output directly. Response.blob() can mask stream errors
+  // as "Failed to fetch" even when there was no network request.
+  let result;
+  if (gzip && asBlob) {
+    const reader = stream.getReader();
+    const parts = [];
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        parts.push(value);
+      }
+      result = new Blob(parts, { type: 'application/gzip' });
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const response = new Response(stream);
+    result = asBlob ? await response.blob() : new Uint8Array(await response.arrayBuffer());
+  }
   onProgress?.(1);
   return result;
 }

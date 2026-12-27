@@ -62,8 +62,8 @@
 
         <div class="space-y-4">
           <div>
-            <div class="text-sm font-medium opacity-80 mb-2">Voxels</div>
-            <label class="inline-flex items-center cursor-pointer mobile-button">
+            <label class="flex items-center justify-between cursor-pointer mobile-button">
+              <span class="text-sm font-medium opacity-80">Show voxels</span>
               <div class="relative">
                 <input id="toggle-vox" type="checkbox" class="sr-only peer" checked>
                 <div class="w-11 h-6 bg-white/10 peer-checked:bg-blue-500/80 rounded-full relative transition"></div>
@@ -71,14 +71,12 @@
                   class="absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform duration-300 ease-in-out peer-checked:translate-x-5">
                 </div>
               </div>
-              <span class="ml-3 text-sm opacity-85">Show voxels (default on)</span>
             </label>
           </div>
 
           <div>
-            <div class="flex items-center justify-between">
-              <div class="text-sm font-medium opacity-80">Minecraft textures</div>
-              <label class="inline-flex items-center cursor-pointer mobile-button">
+            <label class="flex items-center justify-between cursor-pointer mobile-button">
+              <span class="text-sm font-medium opacity-80">Minecraft textures</span>
                 <div class="relative">
                   <input id="toggle-mc" aria-label="Minecraft textures" type="checkbox" class="sr-only peer" disabled>
                   <div
@@ -88,16 +86,15 @@
                     class="absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full transition-transform duration-300 ease-in-out peer-checked:translate-x-5">
                   </div>
                 </div>
-              </label>
-            </div>
-            <div class="text-xs opacity-60 mt-1">Enable after voxels are on.</div>
+            </label>
+            <div id="textures-hint" class="text-xs opacity-60 mt-1">Turn on voxels to use textures.</div>
           </div>
 
           <div class="cursor-pointer hover:bg-white/5 -mx-2 px-2 py-1 rounded" id="voxel-methods-btn" role="button" tabindex="0">
             <div class="flex items-stretch">
               <div class="flex-1">
-                <div class="text-sm font-medium opacity-80">Voxelization Methods</div>
-                <div class="text-xs opacity-60 mt-1">Choose algorithm speed vs accuracy.</div>
+                <div class="text-sm font-medium opacity-80">Voxelization method</div>
+                <div class="text-xs opacity-60 mt-1">Adjust speed and accuracy.</div>
               </div>
               <div class="flex items-center justify-center px-2">
                 <span class="text-2xl opacity-70" data-icon="edit" aria-hidden="true"></span>
@@ -122,7 +119,7 @@
             <div class="text-xs opacity-60 mt-1">Hide original imagery to see voxel coverage.</div>
           </div>
 
-          <div>
+          <div id="map-resolution">
             <div class="text-sm font-medium opacity-80 mb-2">Voxel resolution</div>
             <div class="grid grid-cols-2 md:grid-cols-4 gap-2 md:gap-1 bg-white/5 rounded-xl p-1">
               <button class="res-pill rounded-lg py-2 md:py-1.5 text-sm opacity-80 hover:bg-white/10 mobile-button"
@@ -429,6 +426,7 @@
     <nav id="scene-nav" aria-label="Scene sections">
       <button data-section="capture-area">Area</button>
       <button data-section="single-scene-voxel-controls">Voxels</button>
+      <button id="single-scene-options" type="button" aria-expanded="false" aria-controls="settings-menu voxel-methods-menu"><span data-icon="tune" aria-hidden="true"></span>Options</button>
       <button data-section="scene-export">Export</button>
     </nav>
     <div id="scene-fields" class="single-scene-scroll">
@@ -457,7 +455,6 @@
       </section>
       <section id="single-scene-voxel-controls">
         <h3><span data-icon="boxes" aria-hidden="true"></span> Voxels
-          <button id="single-scene-options" type="button">Options</button>
         </h3>
         <div class="scene-field">
           <label for="single-scene-res-fine">Density per tile</label>

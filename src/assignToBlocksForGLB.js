@@ -2,17 +2,16 @@
 // Drop‑in upgrade: shared atlas + OKLab + color cache (no 960px assumptions)
 
 import * as THREE from 'three';
+import paletteRows from './block-palette.js';
 export { writeStructureGrid as writeStructureNBT, writeMcfunction, generateMcfunction } from './structure-export.js';
 export { writeSpongeSchem, writeMCEditSchematic } from './schematic-export.js';
 /*
 Globals:
-- VANILLA_ATLAS: loaded from /vanilla.atlas
 - textureCache: map of keys -> THREE.Texture (we mainly keep a shared atlas and per-block clones)
 - BLOCKS: [{ name, rgb:{r,g,b}, oklab:{L,a,b}, uv:{offsetX, offsetY, repeatX, repeatY}, mat?:THREE.Material }]
 - kdTree: KD over OKLab
 */
 
-let VANILLA_ATLAS = null;
 const textureCache = {};
 let BLOCKS = [];
 let kdTree = null;
@@ -100,12 +99,10 @@ export function usePrettyPalette(on = true) {
   ]);
 }
 
-const BLOCK_SIZE = 16; // 16×16 textures
 const loader = new THREE.TextureLoader();
 
 // ---- Tunables ---------------------------------------------------------
 const USE_OKLAB = true;                 // perceptual color space
-const ALPHA_MEAN_THRESHOLD = 0.10;      // ignore mostly transparent pixels in color avg
 const LOOKUP_QUANT = { r: 32, g: 64, b: 32 }; // 5-6-5 cache
 const VOX_CHUNK_SIZE = 32;
 const MAX_DENSE_BLOCK_GRID = 50_000_000; // >200MB for Int32Array, so fallback to chunked beyond this
@@ -128,61 +125,6 @@ async function getSharedAtlasTexture() {
   tex.flipY = false; // we'll compute UVs in top-left image space
   textureCache.__sharedAtlas = tex;
   return tex;
-}
-
-// Load atlas JSON (no hardcoded size)
-async function loadVanillaAtlas() {
-  if (VANILLA_ATLAS) return;
-  const resp = await fetch('/vanilla.atlas');
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${resp.statusText}`);
-  VANILLA_ATLAS = await resp.json();
-}
-
-// Compute the 16×16 window (inside padded cell) for a block
-function atlasWindowFor(info, atlasW, atlasH, cellsPerRow) {
-  // Each cell is atlasW/cells; 16×16 sits in the center with equal margins
-  const cellW = atlasW / cellsPerRow;
-  const cellH = atlasH / cellsPerRow;   // should be equal, but don't assume
-  const marginX = (cellW - BLOCK_SIZE) / 2;
-  const marginY = (cellH - BLOCK_SIZE) / 2;
-
-  const sx = info.atlasColumn * cellW + marginX;
-  // const sy = info.atlasRow    * cellH + marginY;
-const sy = atlasH - (info.atlasRow * cellH + marginY + BLOCK_SIZE);
-
-  return { sx, sy, sw: BLOCK_SIZE, sh: BLOCK_SIZE };
-}
-
-// Compute normalized offset/repeat for `KHR_texture_transform`
-function uvTransformFromWindow(win, atlasW, atlasH) {
-  const offsetX = win.sx / atlasW;
-  // flipY=false means WebGL uses bottom-left UV origin; convert top-origin window y to bottom-origin UV
-  const offsetY = (atlasH - (win.sy + win.sh)) / atlasH;
-  const repeatX = win.sw / atlasW;
-  const repeatY = win.sh / atlasH;
-  return { offsetX, offsetY, repeatX, repeatY };
-}
-
-// Average color from that 16×16 window (alpha-weighted)
-function meanColorFromAtlasRegion(atlasImg, win) {
-  const canvas = document.createElement('canvas');
-  canvas.width = win.sw; canvas.height = win.sh;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  // Read using bottom-left origin to match shader sampling (flip Y window)
-  const syBL = atlasImg.height - (win.sy + win.sh);
-  ctx.drawImage(atlasImg, win.sx, syBL, win.sw, win.sh, 0, 0, win.sw, win.sh);
-  const data = ctx.getImageData(0, 0, win.sw, win.sh).data;
-  let R = 0, G = 0, B = 0, Aw = 0;
-  for (let i = 0; i < data.length; i += 4) {
-    const a = data[i + 3] / 255;
-    if (a < ALPHA_MEAN_THRESHOLD) continue;
-    R += data[i] * a;
-    G += data[i + 1] * a;
-    B += data[i + 2] * a;
-    Aw += a;
-  }
-  if (Aw <= 1e-6) return { r: 0, g: 0, b: 0 };
-  return { r: (R / Aw) / 255, g: (G / Aw) / 255, b: (B / Aw) / 255 };
 }
 
 // sRGB->linear (for OKLab)
@@ -256,45 +198,17 @@ function makeBlockMaterial(sharedAtlas, uv) {
 /*******************************************************
  * 1) LOAD ATLAS, PREPARE BLOCKS WITH UV TRANSFORMS
  ******************************************************/
-async function loadAllBlocks() {
-  await loadVanillaAtlas();
-  const sharedAtlas = await getSharedAtlasTexture();
-  const atlasImg = sharedAtlas.image;
-  const atlasW = atlasImg.width;
-  const atlasH = atlasImg.height;
-  const cells = VANILLA_ATLAS.atlasSize | 0;
-
-  const blocks = VANILLA_ATLAS.blocks || [];
-  const out = [];
-
-  // We only consider entries that also exist in textures map
-  await Promise.all(blocks.map(async (b) => {
-    const raw = b.name.replace('minecraft:', '');
-    const atlasKey = `minecraft:block/${raw}`;
-    const info = VANILLA_ATLAS.textures?.[atlasKey];
-    if (!info) return; // skip things not mapped in the atlas
-    if (BLOCK_ALLOW && BLOCK_ALLOW.length && !_matches(raw, BLOCK_ALLOW)) return;
-    if (BLOCK_DENY && BLOCK_DENY.length && _matches(raw, BLOCK_DENY)) return;
-
-    // Compute 16×16 window and uv transform
-    const win = atlasWindowFor(info, atlasW, atlasH, cells);
-    const uv = uvTransformFromWindow(win, atlasW, atlasH);
-
-    // Average color from the exact 16×16 we will sample
-    const rgb = meanColorFromAtlasRegion(atlasImg, win);
-    const okl = USE_OKLAB ? rgbToOKLab(rgb.r, rgb.g, rgb.b) : null;
-
-    out.push({
-      name: raw,
-      rgb,
-      oklab: okl,
-      uv,
-      // lazily create material per block when we actually build geometry
-      material: null
+// Block matching must work even when the texture server is unreachable.
+function loadAllBlocks() {
+  BLOCKS = [];
+  for (const [name, r, g, b, offsetX, offsetY, repeatX, repeatY] of paletteRows) {
+    if (BLOCK_ALLOW?.length && !_matches(name, BLOCK_ALLOW)) continue;
+    if (BLOCK_DENY?.length && _matches(name, BLOCK_DENY)) continue;
+    BLOCKS.push({
+      name, rgb: { r, g, b }, oklab: USE_OKLAB ? rgbToOKLab(r, g, b) : null,
+      uv: { offsetX, offsetY, repeatX, repeatY }, material: null
     });
-  }));
-
-  BLOCKS = out;
+  }
 }
 
 /*******************************************************
@@ -663,14 +577,9 @@ class ChunkedIntGrid {
  ******************************************************/
 export async function initBlockData() {
   if (BLOCKS.length && kdTree) return;
-  await loadAllBlocks();
-  if (!BLOCKS.length) {
-    console.error('No blocks loaded from atlas.');
-    return;
-  }
+  loadAllBlocks();
+  if (!BLOCKS.length) throw new Error('No Minecraft blocks match the current filters.');
   buildBlockKDTree();
-  // Pre-load shared atlas so we don’t hiccup on the first material clone
-  await getSharedAtlasTexture();
 }
 
 // Shared preview lookup: the same 5-6-5 color bins used by block assignment,

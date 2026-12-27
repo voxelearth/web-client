@@ -15,7 +15,10 @@ formats. GLB exports build an export-only greedy surface with hidden faces
 removed. Textured surfaces use repeating block textures and merge compatible
 faces. Voxel exports write GLB batches directly. Oversized scenes download as a ZIP64
 archive of GLB parts that share a coordinate system.
-All four Minecraft formats run in the export worker. Existing export
+All four Minecraft formats run in the export worker. Block matching uses a
+bundled color table, so these downloads need neither atlas request. Regenerate
+the table with `node scripts/build-block-palette.mjs` after changing either
+public vanilla atlas asset. Textured rendering still loads the PNG. Existing export
 confirmation controls remain enforced.
 
 ### Large Minecraft exports
@@ -160,7 +163,7 @@ use the same radius, SSE and density. They require network access.
 
 
 Run `npm run test:large-exports` to encode all six voxel export variants
-on 1,453,800 procedural samples in a 895 × 96 × 895 grid. It checks file
+on 2,784,520 procedural samples in a 1200 × 96 × 1200 grid. It checks file
 signatures, progress, cancellation, retry and retained preview buffers.
 `npm run test:single-scene` also reloads GLBs, checks six views of a rotated
 model and saves a download. `npm run test:progress` checks the responsive UI.
