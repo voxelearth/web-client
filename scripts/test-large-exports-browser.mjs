@@ -35,9 +35,12 @@ try {
     } catch (error) {
       if (error.message !== 'Export canceled') throw error;
     }
+    // Exercise the same worker retirement boundary without a GiB fixture.
+    session.outputBytes = 1024 ** 3 - 1;
     const startNbt = performance.now(), updates = [];
     const nbt = await session.run(grid, 'nbt', (_, p) => updates.push(p), matrix, true);
     const ms = Math.round(performance.now() - startNbt);
+    if (session.worker || session.outputBytes || session.grid) throw new Error('Large export worker was retained');
     const header = [...new Uint8Array(await nbt.slice(0, 4).arrayBuffer())];
     // Check the entire gzip stream without allocating millions of JS objects.
     const reader = nbt.stream().pipeThrough(new DecompressionStream('gzip')).getReader();

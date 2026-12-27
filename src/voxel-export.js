@@ -30,6 +30,7 @@ async function sendGrid(worker, payload, isCurrent) {
 
 export class VoxelExportSession {
   generation = 0;
+  outputBytes = 0;
 
   async run(grid, format, onProgress, matrix, asBlob = format.startsWith('glb-'), compress = false) {
     if (this.pending) throw new Error('An export is already running');
@@ -56,6 +57,11 @@ export class VoxelExportSession {
         if (data.status === 'error') { this.dispose(); reject(new Error(data.message)); return; }
         this.grid = grid;
         this.paletteKey = paletteKey;
+        // Recycle the worker after a GiB of output. Chromium can otherwise
+        // exhaust its Blob storage on the next large export even after the
+        // previous download finished. The preview still owns the source grid.
+        this.outputBytes += data.result.size;
+        if (this.outputBytes >= 1024 ** 3) this.dispose();
         resolve(data.result);
       };
       const fail = error => this.dispose(error.message || 'Export worker stopped. Check available memory and retry.');
@@ -71,6 +77,7 @@ export class VoxelExportSession {
 
   dispose(message = 'Export canceled') {
     this.generation++;
+    this.outputBytes = 0;
     this.worker?.terminate();
     this.worker = null;
     this.pending?.(new Error(message));
