@@ -13,7 +13,7 @@ function checkLength(length) {
 
 // Batches and images become immutable Blob parts as soon as they're ready.
 // No second scene graph, duplicate index streams, or final contiguous buffer.
-export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes = 0xfe000000) {
+export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes = 0xfe000000, compress = false) {
   const byMaterial = new Map();
   // Each material has its own growable vertex buffer. Use the full 16-bit
   // range for small palettes, but keep the working set bounded on city scenes.
@@ -117,7 +117,7 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes 
     flush(batch);
     batch.positions = batch.words = null;
   }
-  if (pages.length === 1) return encodePage(pages[0], blocks, matrix, onProgress);
+  if (!compress && pages.length === 1) return encodePage(pages[0], blocks, matrix, onProgress);
 
   // A GLB has a 32-bit file length. Keep all parts in the original coordinate
   // system and stream a ZIP64 container instead of truncating any faces.
@@ -126,7 +126,7 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes 
     const file = await encodePage(pages[i], blocks, matrix);
     pages[i] = null;
     return file;
-  }, (i, fraction) => onProgress?.('Archiving GLB parts', start + (1 - start) * (i + fraction) / pages.length));
+  }, (i, fraction) => onProgress?.(compress ? 'Compressing GLB' : 'Archiving GLB parts', start + (1 - start) * (i + fraction) / pages.length), compress);
 }
 
 async function encodePage(page, blocks, matrix, onProgress) {

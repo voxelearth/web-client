@@ -56,13 +56,15 @@ and disposes owned GPU resources; late loads are discarded.
 
 ## High-density scenes
 
-At an effective resolution of 1,300 or higher, a 448-cell overview builds
+At an effective resolution of 1,300 or higher, a 256–448 cell overview builds
 alongside the requested grid. Orbiting and distant views use the overview.
 Zoom in or select **Full detail** to inspect the full geometry. Export always
-reads the requested grid. At 1,500 or higher, the 2.5D scan can run in two or
-three workers depending on browser memory and CPU hints. Each worker owns
+reads the requested grid. At 1,500 or higher, the 2.5D scan can run in two to
+four workers depending on browser memory and CPU hints. Each worker owns
 whole chunks and samples one adjacent layer to avoid internal faces.
 
+Set VOXEL_RADIUS to 1000 to cover a 1 km radius with the expanded USGS fixture.
+Set VOXEL_GLB_ZIP to 1 to exercise compressed GLB downloads.
 Set VOXEL_DENSITY to 512 or 1024 for the live and open-terrain tests. Set
 VOXEL_BASE_URL to test an existing deployment. The open-terrain test routes
 tile requests to the USGS fixture in the browser. Allow space for downloads

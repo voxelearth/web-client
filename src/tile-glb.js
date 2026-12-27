@@ -22,7 +22,7 @@ function estimateTileBytes(tile) {
   return bytes;
 }
 
-export async function writeTileGlb(container, onProgress, checkCanceled, target = 512 * 1024 * 1024) {
+export async function writeTileGlb(container, onProgress, checkCanceled, target = 512 * 1024 * 1024, compress = false) {
   const batches = [[]];
   const visible = container.children.filter(tile => tile.visible);
   if (!container.visible || !visible.length) throw new Error('No visible tiles to export');
@@ -46,11 +46,16 @@ export async function writeTileGlb(container, onProgress, checkCanceled, target 
     // Borrow the visible child references, preserving each tile's parent,
     // local transform, and shared resources in the active viewer.
     root.children = batches[i];
+    let encoded = 0;
     const exporter = new GLTFExporter();
     exporter.register(() => ({
       writeNode(node) {
         checkCanceled();
-        if (node.parent === container) onProgress?.('Encoding original tiles…', .95 * ++complete / visible.length);
+        if (node.parent === container) {
+          const progress = compress ? (i + .5 * ++encoded / batches[i].length) / batches.length
+            : .95 * ++complete / visible.length;
+          onProgress?.('Encoding original tiles…', progress);
+        }
       }
     }));
     const bytes = await exporter.parseAsync(root, { binary: true, onlyVisible: true, maxTextureSize: 4096 });
@@ -58,7 +63,11 @@ export async function writeTileGlb(container, onProgress, checkCanceled, target 
     return new Blob([bytes], { type: 'model/gltf-binary' });
   }
   onProgress?.('Encoding original tiles…', 0);
-  const result = batches.length === 1 ? await encode(0) : await zipGlbParts(batches.length, encode);
+  const result = !compress && batches.length === 1 ? await encode(0) :
+    await zipGlbParts(batches.length, encode, (i, f) => {
+      checkCanceled();
+      if (compress) onProgress?.('Compressing GLB', (i + .5 + .5 * f) / batches.length);
+    }, compress);
   checkCanceled();
   onProgress?.('Finalizing download…', 1);
   return result;

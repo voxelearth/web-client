@@ -31,10 +31,10 @@ async function sendGrid(worker, payload, isCurrent) {
 export class VoxelExportSession {
   generation = 0;
 
-  async run(grid, format, onProgress, matrix, asBlob = format.startsWith('glb-')) {
+  async run(grid, format, onProgress, matrix, asBlob = format.startsWith('glb-'), compress = false) {
     if (this.pending) throw new Error('An export is already running');
     const generation = this.generation;
-    const payload = { format, matrix };
+    const payload = { format, matrix, compress };
     let paletteKey = this.paletteKey;
     if (format !== 'glb-color') {
       await initBlockData();
@@ -88,5 +88,7 @@ export function downloadExport(data, filename) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  // The browser owns the download once it starts. Avoid pinning consecutive
+  // gigabyte-sized exports for a minute in the browser's Blob storage.
+  setTimeout(() => URL.revokeObjectURL(url), data.size >= 128 * 1024 * 1024 ? 5000 : 60000);
 }

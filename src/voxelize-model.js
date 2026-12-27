@@ -71,7 +71,9 @@ function textureToPixels(tex) {
   /* DataTexture or compressed → already has .image.data */
   if (tex.image && tex.image.data && tex.image.width && tex.image.height) {
     return new ImageData(
-      new Uint8ClampedArray(tex.image.data.buffer),
+      // Worker transfers must not detach the source texture or a sibling
+      // slice's buffer. Copy only the view, even for suballocated textures.
+      new Uint8ClampedArray(tex.image.data.buffer, tex.image.data.byteOffset, tex.image.data.byteLength).slice(),
       tex.image.width,
       tex.image.height
     );
@@ -129,7 +131,7 @@ export function serializeModel(model, { preRotateYDeg = 0, cache = true } = {}) 
         const t = mat[key];
         if (!(t && t.isTexture)) continue;
 
-        const idata = textureToPixels(t);
+        const idata = imageStore.get(t.source.uuid) ?? textureToPixels(t);
         if (idata) {
           if (!imageStore.has(t.source.uuid)) imageStore.set(t.source.uuid, idata);
 
@@ -715,9 +717,13 @@ async function voxelizeSlices(options, count) {
   options.onStart?.({ terminate: cancel });
   const parts = [];
   try {
+    // Rotated models bypass the persistent cache. Bake their transform and
+    // read their texture pixels once, then transfer a private copy per slice.
+    const source = serializeModel(options.model, { preRotateYDeg: options.preRotateYDeg });
     await Promise.all(Array.from({ length: count }, async (_, index) => {
       const result = await voxelizeModelWithWorker({
         ...options, slice: { index, count },
+        serializedModel: index === count - 1 ? source : cloneSerializedModel(source),
         onStart: controller => cancelled ? controller.terminate() : controllers.push(controller),
         onProgress: (_, fraction) => {
           progress[index] = fraction;
@@ -731,28 +737,40 @@ async function voxelizeSlices(options, count) {
     const result = parts.find(p => p.voxelCount);
     if (!result) throw new Error('No voxels were generated');
     const total = parts.reduce((n, part) => n + part.voxelCount, 0);
-    const Index = result._voxelGrid.sparse.indices.constructor;
-    const indices = new Index(total), colors = new Uint32Array(total);
-    const mesh = {};
-    let offset = 0, deadline = nowMs() + 6;
-    for (const part of parts) {
-      for (const [key, value] of Object.entries(part.stats.mesh ?? {})) mesh[key] = (mesh[key] ?? 0) + value;
-      if (!part.voxelCount) continue;
-      const sparse = part._voxelGrid.sparse;
-      for (let i = 0; i < part.voxelCount; i += 524288) {
-        indices.set(sparse.indices.subarray(i, i+524288), offset+i);
-        colors.set(sparse.colors.subarray(i, i+524288), offset+i);
-        if (nowMs() > deadline) {
-          await nextFrame();
-          if (cancelled) throw new Error('Voxelization cancelled');
-          deadline = nowMs() + 6;
+    // Large terrain uses 64-bit indices. Join that column first, releasing
+    // the transferred section buffers before allocating the color column.
+    // A single populated section already owns the complete sparse grid.
+    if (total !== result.voxelCount) {
+      const merged = {};
+      let deadline = nowMs() + 6;
+      for (const name of ['indices', 'colors']) {
+        const Column = result._voxelGrid.sparse[name].constructor;
+        const column = merged[name] = new Column(total);
+        let offset = 0;
+        for (const part of parts) {
+          if (!part.voxelCount) continue;
+          const values = part._voxelGrid.sparse[name];
+          for (let i = 0; i < part.voxelCount; i += 524288) {
+            column.set(values.subarray(i, i + 524288), offset + i);
+            if (nowMs() > deadline) {
+              await nextFrame();
+              if (cancelled) throw new Error('Voxelization cancelled');
+              deadline = nowMs() + 6;
+            }
+          }
+          offset += part.voxelCount;
+          part._voxelGrid.sparse[name] = null;
+          // These buffers belong solely to this private worker result.
+          values.buffer.transfer?.(0);
         }
       }
-      offset += part.voxelCount;
-      part._voxelGrid.sparse = null;
+      result._voxelGrid.sparse = merged;
+    }
+    const mesh = {};
+    for (const part of parts) {
+      for (const [key, value] of Object.entries(part.stats.mesh ?? {})) mesh[key] = (mesh[key] ?? 0) + value;
       if (part !== result) for (const child of [...part.voxelMesh.children]) result.voxelMesh.add(child);
     }
-    result._voxelGrid.sparse = { indices, colors };
     result.voxelCount = total;
     result.stats = { ...result.stats, mesh, sectionCount: count, totalMs: nowMs() - start,
       rasterMs: Math.max(...parts.map(p => p.stats.rasterMs)), meshMs: Math.max(...parts.map(p => p.stats.meshMs)) };
@@ -868,7 +886,10 @@ export async function voxelizeModel({ model, renderer = null, resolution = 200, 
   if (method === '2.5d-scan' && needGrid && renderMode === 'packed' && resolution >= 1500 && typeof navigator !== 'undefined') {
     const cores = navigator.hardwareConcurrency || 2;
     const memory = navigator.deviceMemory || 4;
-    const count = cores >= 8 && memory >= 8 ? 3 : cores >= 4 && memory >= 4 ? 2 : 1;
+    // At very high densities the overview finishes early, freeing the
+    // fourth pool slot while the other sections are still rasterizing.
+    const count = resolution >= 4096 && cores >= 12 && memory >= 8 ? 4
+      : cores >= 8 && memory >= 8 ? 3 : cores >= 4 && memory >= 4 ? 2 : 1;
     if (count > 1) return voxelizeSlices({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy }, count);
   }
   return voxelizeModelWithWorker({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy });

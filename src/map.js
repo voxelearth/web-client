@@ -688,12 +688,13 @@ class HUD {
 
     // No local voxelize toggle; rebuilding is driven by global state + controls
 
+    const glbZip = document.querySelector('#scene-glb-zip');
     const exportGlbBtn = document.querySelector('#export-glb-btn');
     const exportBtn = document.querySelector('#single-scene-export-btn');
     const exportFmt = document.querySelector('#single-scene-export-format');
     const cancel = document.querySelector('#cancel-export-btn');
     const checks = [...document.querySelectorAll('[data-single-scene-compliance]')];
-    const inputs = [resInput, resFine, rotSlider, rotValue, ...resPills, exportFmt];
+    const inputs = [resInput, resFine, rotSlider, rotValue, ...resPills, exportFmt, glbZip];
     let exporting = false;
     const applyComplianceState = this._refreshExports = () => {
       const busy = exporting || fetchBtn.disabled || this._building || this._rebuildTimer;
@@ -721,8 +722,8 @@ class HUD {
         cancel.classList.remove('hidden');
         progress(glb ? 'Preparing GLB…' : 'Preparing export…', 0);
         if (glb) {
-          const mime = await viewer.generateCombineGltf(progress);
-          progress(mime === 'application/zip' ? 'Exported GLB parts as ZIP' : 'GLB exported');
+          const mime = await viewer.generateCombineGltf(progress, glbZip.checked);
+          progress(mime === 'application/zip' ? 'Exported GLB as ZIP' : 'GLB exported');
         } else {
           const fmt = exportFmt.value;
           const file = await viewer.exportSession.run(grid, fmt, progress, undefined, true);
@@ -940,7 +941,10 @@ class HUD {
     };
     viewer._voxelController = { terminate: cancel };
     const onStart = controller => canceled ? controller.terminate() : controllers.push(controller);
-    const overviewRes = computedResolution >= 1300 ? 448 : 0;
+    // Match the overview to the projected size at camera fit. Smaller canvases
+    // need fewer faces while navigating. Zoom and exports retain full density.
+    const overviewRes = computedResolution >= 1300
+      ? Math.min(448, Math.max(256, Math.round(viewer.renderer.domElement.height * .45))) : 0;
     const overviewKey = [overviewRes, rotDeg].join('/');
     const reuse = overviewRes && old?.userData.overviewKey === overviewKey;
     const overview = !overviewRes || reuse ? null : voxelizeModel({

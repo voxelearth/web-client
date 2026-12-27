@@ -12,8 +12,13 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 
 const density = Number(process.env.VOXEL_DENSITY || 256);
 const target = process.env.VOXEL_BASE_URL;
-const lat = 37.755, lon = -122.447, width = 321;
-const source = 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=-122.457,37.747,-122.437,37.763&bboxSR=4326&imageSR=4326&format=tiff&pixelType=F32&compression=NONE&size=321,321&adjustAspectRatio=false&f=image';
+const radius = Number(process.env.VOXEL_RADIUS || 520);
+assert.ok(radius >= 20 && radius <= 1000, 'USGS fixture covers radii up to 1000 m');
+const lat = 37.755, lon = -122.447;
+const span = radius > 650 ? 480 : 320;
+const width = span + 1;
+const bbox = span === 480 ? '-122.462,37.743,-122.432,37.767' : '-122.457,37.747,-122.437,37.763';
+const source = `https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=${bbox}&bboxSR=4326&imageSR=4326&format=tiff&pixelType=F32&compression=NONE&size=${width},${width}&adjustAspectRatio=false&f=image`;
 const response = await fetch(source, { signal: AbortSignal.timeout(60000) });
 assert.ok(response.ok, 'USGS returned ' + response.status);
 const tiff = Buffer.from(await response.arrayBuffer());
@@ -33,8 +38,8 @@ function point(x, y) {
   const tile = Math.floor(x/tw) + Math.ceil(width/tw) * Math.floor(y/th);
   const height = tiff.readFloatLE(tiff.readUInt32LE(offsets + tile * 4) + ((y % th) * tw + x % tw) * 4);
   assert.ok(height > 0 && height < 500, 'Missing or invalid San Francisco elevation');
-  const phi = (lat + (160-y)*.016/width) * Math.PI/180;
-  const lambda = (lon + (x-160)*.020/width) * Math.PI/180;
+  const phi = (lat + (span/2-y)*(.016*span/320)/width) * Math.PI/180;
+  const lambda = (lon + (x-span/2)*(.020*span/320)/width) * Math.PI/180;
   const e2 = 0.00669437999014, n = 6378137 / Math.sqrt(1 - e2 * Math.sin(phi)**2);
   const r = (n + height) * Math.cos(phi);
   return new Vector3(r*Math.cos(lambda), r*Math.sin(lambda), (n*(1-e2)+height)*Math.sin(phi));
@@ -45,7 +50,7 @@ globalThis.FileReader ??= class {
   async readAsArrayBuffer(blob) { this.result = await blob.arrayBuffer(); this.onloadend(); }
 };
 const children = [], tiles = new Map();
-for (let j = 0; j < 320; j += 40) for (let i = 0; i < 320; i += 40) {
+for (let j = 0; j < span; j += 40) for (let i = 0; i < span; i += 40) {
   const start = point(i+20, j+20), vertices = [], indices = [], box = new Box3();
   for (let y = 0; y <= 40; y++) for (let x = 0; x <= 40; x++) {
     const p = point(i+x,j+y);
@@ -96,11 +101,11 @@ try {
   await page.click('[data-model=single-scene]');
   capture = true;
   await page.fill('#single-scene-coords', lat + ',' + lon);
-  await page.fill('#single-scene-radius-value','520');
+  await page.fill('#single-scene-radius-value',String(radius));
   await page.fill('#single-scene-sse-value','20');
   await page.fill('#single-scene-res-input', String(density));
   await page.locator('#single-scene-res-input').press('Enter');
-  for (const [id, value] of [['radius','520'],['sse','20'],['res-fine',String(density)]]) {
+  for (const [id, value] of [['radius',String(radius)],['sse','20'],['res-fine',String(density)]]) {
     assert.equal(await page.inputValue('#single-scene-' + id), value);
   }
   const started = performance.now();
@@ -141,6 +146,7 @@ try {
   for (const type of ['nbt','schem','schematic','mcfunction','mcfunction-zip','colored','textured','original']) {
     if (process.env.VOXEL_FORMATS && !process.env.VOXEL_FORMATS.split(',').includes(type)) continue;
     const glb = ['colored','textured','original'].includes(type);
+    if (glb && process.env.VOXEL_GLB_ZIP === '1') await page.check('#scene-glb-zip');
     if (!glb) await page.selectOption('#single-scene-export-format',type);
     if (type === 'textured') {
       await page.evaluate(() => window.singleSceneViewer.setMinecraftEnabled(true));
@@ -164,6 +170,7 @@ try {
     const header = Buffer.alloc(12);
     try { await handle.read(header,0,12,0); } finally { await handle.close(); }
     if (type === 'mcfunction-zip') assert.equal(download.suggestedFilename(), 'structure.mcfunction.zip');
+    if (glb && process.env.VOXEL_GLB_ZIP === '1') assert.ok(archive);
     if (archive) assert.equal(header.readUInt32LE(0),0x04034b50);
     else if (glb) {
       assert.equal(header.toString('ascii',0,4),'glTF');

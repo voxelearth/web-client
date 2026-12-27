@@ -72,7 +72,11 @@ export class SingleSceneViewer {
 			if (this.voxelMeshes[0]?.userData.overviewUnit) {
 				this._moving = true;
 				clearTimeout(this._settle);
-				this._settle = setTimeout(() => { this._moving = false; this.render(); }, 170);
+				this._settle = setTimeout(() => {
+					this._moving = false;
+					// Only draw again when stopping actually switches geometry.
+					if (this.updateDetail()) this.render();
+				}, 170);
 			}
 			this.render();
 		};
@@ -104,11 +108,15 @@ export class SingleSceneViewer {
 		const distance = this.camera.position.distanceTo(this.controls.target);
 		const pixelSize = unit * this.renderer.domElement.height * this.camera.projectionMatrix.elements[5]
 			/ (2 * Math.max(.001, distance));
-		const overview = !this._fullDetail?.checked && (this._moving || pixelSize < 1.55);
+		// A tall or high-DPI display can exceed the pixel threshold even at
+		// the initial camera fit. Keep the overview until the user zooms in.
+		const nearFit = distance >= this._fitDistance * .75;
+		const overview = !this._fullDetail?.checked && (this._moving || nearFit || pixelSize < 1.55);
 		if (root.userData.overviewActive === overview) return;
 		root.userData.overviewActive = overview;
 		for (const child of root.children) child.visible = !!child.userData.overview === overview;
 		if (this._detailStatus) this._detailStatus.textContent = overview ? 'Overview' : 'Full detail';
+		return true;
 	}
 
 	// OrbitControls has no damping. Coalesce interaction events into one frame
@@ -235,20 +243,21 @@ export class SingleSceneViewer {
 		camera.position.copy(center).add(new THREE.Vector3(dist, dist * 0.4, dist));
 		controls.target.copy(center);
 		controls.update();
+		this._fitDistance = camera.position.distanceTo(controls.target);
 	}
 
-	async generateCombineGltf(onProgress) {
-		const bytes = await this.exportGlb(onProgress, true);
+	async generateCombineGltf(onProgress, compress = false) {
+		const bytes = await this.exportGlb(onProgress, true, compress);
 		downloadExport(bytes, bytes.type === 'application/zip' ? 'combined_3d_tiles.zip' : 'combined_3d_tiles.glb');
 		return bytes.type;
 	}
 
-	async exportGlb(onProgress, asBlob = false) {
+	async exportGlb(onProgress, asBlob = false, compress = false) {
 		const mesh = this.voxelMeshes?.[0];
 		if (mesh?.visible && this.voxelizer?._voxelGrid) {
 			mesh.updateWorldMatrix(true, false);
 			const blob = await this.exportSession.run(this.voxelizer._voxelGrid,
-				mesh.userData.__mcApplied ? 'glb-blocks' : 'glb-color', onProgress, mesh.matrixWorld.toArray());
+				mesh.userData.__mcApplied ? 'glb-blocks' : 'glb-color', onProgress, mesh.matrixWorld.toArray(), true, compress);
 			// Downloads can use the worker's Blob directly. Keep the existing
 			// ArrayBuffer API for callers parsing the exported model in memory.
 			return asBlob ? blob : blob.arrayBuffer();
@@ -257,7 +266,7 @@ export class SingleSceneViewer {
 		const generation = this.exportSession.generation;
 		const blob = await writeTileGlb(this.tilesContainer, onProgress, () => {
 			if (this.destroyed || this.exportSession.generation !== generation) throw new Error('Export canceled');
-		});
+		}, undefined, compress);
 		return asBlob ? blob : blob.arrayBuffer();
 	}
 
@@ -272,8 +281,9 @@ export class SingleSceneViewer {
 			this._blockResources = resources;
 			for (const mesh of this.voxelMeshes) setPackedVoxelTextures(mesh, resources, this._mcEnabled);
 			previous?.lookup.dispose();
+		} else {
+			for (const mesh of this.voxelMeshes) setPackedVoxelTextures(mesh, this._blockResources, this._mcEnabled);
 		}
-		for (const mesh of this.voxelMeshes) setPackedVoxelTextures(mesh, this._blockResources, this._mcEnabled);
 		this.render();
 	}
 

@@ -54,6 +54,14 @@ assert.equal(triangles, count * 12);
 console.log('Voxel GLB round trip passed: sparse seams, UV grid crop, transforms, winding, colors and multi-batch indices.');
 
 const { BlobReader, BlobWriter, ZipReader } = await import('@zip.js/zip.js');
+const zipped = await writeVoxelGlb(grid, null, matrix, null, undefined, true);
+const zippedReader = new ZipReader(new BlobReader(zipped), { useWebWorkers: false });
+const compressedEntries = await zippedReader.getEntries();
+assert.equal(compressedEntries.length, 1);
+assert.equal(compressedEntries[0].compressionMethod, 8);
+const restored = await compressedEntries[0].getData(new BlobWriter(), { checkSignature: true });
+assert.deepEqual(await restored.arrayBuffer(), await (await writeVoxelGlb(grid, null, matrix)).arrayBuffer());
+await zippedReader.close();
 // Force a small split limit to test ZIP64 without allocating a 4 GiB scene.
 const archive = await writeVoxelGlb(grid, null, matrix, null, 2 * 1024 * 1024);
 assert.equal(archive.type, 'application/zip');

@@ -36,7 +36,7 @@ self.onmessage = async ({ data }) => {
     const label = format === 'mcfunction-zip' ? 'Compressing commands' : glb ? 'Building GLB' : `Writing .${format}`;
     encode(label, 0);
     const result = glb
-      ? await writeVoxelGlb(grid, color ? null : blocks, matrix, encode)
+      ? await writeVoxelGlb(grid, color ? null : blocks, matrix, encode, undefined, data.compress)
       : await writers.get(format)(blocks, { asBlob: true, onProgress: f => encode(label, f) });
     if (!result?.size) throw new Error('The encoder returned an empty file');
     report('Preparing download', 1);
