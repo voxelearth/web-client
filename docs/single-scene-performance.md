@@ -58,10 +58,11 @@ and disposes owned GPU resources; late loads are discarded.
 
 ## High-density scenes
 
-At an effective resolution of 1,300 or higher, a 256–448 cell overview builds
-alongside the requested grid. Orbiting and distant views use the overview.
-Zoom in or select **Full detail** to inspect the full geometry. Export always
-reads the requested grid. At 1,500 or higher, the 2.5D scan can run in two to
+The first build at an effective resolution of 1,300 or higher can show a
+temporary 256–448 cell preview. Once ready, the viewer releases that preview
+and keeps the selected density while orbiting or zooming. Rebuilds keep the
+previous mesh visible until its replacement is ready. Exports use the same
+full-resolution grid. At 1,500 or higher, the 2.5D scan can run in two to
 four workers depending on browser memory and CPU hints. Each worker owns
 whole chunks and samples one adjacent layer to avoid internal faces.
 

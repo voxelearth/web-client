@@ -159,9 +159,3 @@ option { background: var(--panel); color: white; }
   * { transition: none !important; }
   #scene-progress progress:indeterminate::-webkit-progress-bar { animation: none; }
 }
-
-#scene-detail-row { margin-top: 12px; font-size: 13px; }
-#scene-detail-row label { cursor: pointer; }
-#scene-detail-row input { accent-color: var(--accent); }
-#scene-detail-status { color: var(--accent); float: right; }
-#scene-detail-row small { display: block; color: var(--muted); margin-top: 4px; line-height: 1.45; }

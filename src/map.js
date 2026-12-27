@@ -17,7 +17,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 
 import { voxelizeModel, WEBGPU_WORKER_POOL_SIZE, invalidateSerializedModel } from './voxelize-model.js';
 import { VoxelLodCache, selectVoxelLod, projectedVoxelDemand } from './voxel-lod.js';
-import { indexPackedOverview, setPackedVoxelTextures } from './packed-voxel-renderer.js';
+import { batchFullDetail, indexPackedOverview, setPackedVoxelTextures } from './packed-voxel-renderer.js';
 import { fetchEarthResource } from './earth-fetch.js';
 import { downloadExport } from './voxel-export.js';
 import { initializeMobileUI, mobileDevice, renderPixelRatio } from './mobile-ui.js';
@@ -925,8 +925,8 @@ class HUD {
     // its replacement. The old preview and its original grid stay usable.
     if (viewer.exportSession.worker && !viewer.exportSession.pending) viewer.exportSession.dispose();
 
-    // Start a small overview in parallel, so even multi-million cell jobs
-    // become navigable before the export grid finishes. Reuse it on resizes.
+    // Only the first build needs a loading preview. During a rebuild
+    // leave the previous full-resolution mesh on screen.
     const common = { model: source, renderer: viewer.renderer, scene: viewer.scene,
       renderMode: 'packed', preRotateYDeg: rotDeg };
     const controllers = [];
@@ -938,13 +938,9 @@ class HUD {
     };
     viewer._voxelController = { terminate: cancel };
     const onStart = controller => canceled ? controller.terminate() : controllers.push(controller);
-    // Match the overview to the projected size at camera fit. Smaller canvases
-    // need fewer faces while navigating. Zoom and exports retain full density.
-    const overviewRes = computedResolution >= 1300
+    const overviewRes = !old && state.vox && computedResolution >= 1300
       ? Math.min(448, Math.max(256, Math.round(viewer.renderer.domElement.height * .45))) : 0;
-    const overviewKey = [overviewRes, rotDeg].join('/');
-    const reuse = overviewRes && old?.userData.overviewKey === overviewKey;
-    const overview = !overviewRes || reuse ? null : voxelizeModel({
+    if (overviewRes) voxelizeModel({
       ...common, resolution: overviewRes, needGrid: false, method: '2.5d-scan', onStart,
     }).then(result => {
       const mesh = result.voxelMesh;
@@ -976,7 +972,10 @@ class HUD {
           if (!stale()) this._logSingleScene(message, fraction);
         }
       });
-      await overview;
+      // A late preview must never replace a finished scene.
+      canceled = true;
+      dispose(preview);
+      preview = null;
     } catch (error) {
       cancel();
       if (!stale()) {
@@ -1008,18 +1007,8 @@ class HUD {
       return;
     }
     const voxelMesh = vox.voxelMesh;
+    batchFullDetail(voxelMesh);
     voxelMesh.userData.buildKey = key;
-    const overviewChildren = reuse ? old.children.filter(child => child.userData.overview) : [...(preview?.children ?? [])];
-    if (overviewChildren.length) {
-      voxelMesh.userData.overviewUnit = overviewChildren[0].scale.x;
-      voxelMesh.userData.overviewKey = overviewKey;
-      for (const child of overviewChildren) {
-        child.userData.overview = true;
-        voxelMesh.add(child);
-      }
-    }
-    preview?.removeFromParent();
-    preview = null;
     viewer._voxelController = null;
 
 

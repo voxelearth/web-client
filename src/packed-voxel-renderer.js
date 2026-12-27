@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 
 const vertexShader = `
+#ifdef QUAD_TABLE
+uniform highp usampler2D quadTable;
+#else
 in uvec2 packedQuad;
 #ifdef BATCHED_CHUNKS
 in uint packedChunk;
+#endif
 #endif
 flat out uint facePayload;
 flat out uint faceTextured;
@@ -11,6 +15,17 @@ flat out uvec2 faceSize;
 flat out uint faceDirection;
 out vec2 faceUV;
 void main() {
+#ifdef QUAD_TABLE
+  int quad = gl_VertexID / 6;
+  uvec4 record = texelFetch(quadTable, ivec2(quad & 255, quad >> 8), 0);
+  uvec2 packedQuad = record.xy;
+  uint packedChunk = record.z;
+  int vertex = gl_VertexID % 6;
+  vec2 corner = vec2(vertex == 1 || vertex == 2 || vertex == 4 ? 1.0 : 0.0,
+                     vertex == 2 || vertex >= 4 ? 1.0 : 0.0);
+#else
+  vec2 corner = position.xy;
+#endif
   uint bits = packedQuad.x;
   vec3 p = vec3(float(bits & 63u), float((bits >> 6u) & 63u), float((bits >> 12u) & 63u));
   faceSize = uvec2(((bits >> 18u) & 31u) + 1u, ((bits >> 23u) & 31u) + 1u);
@@ -18,7 +33,6 @@ void main() {
   faceDirection = direction;
   int d = int(direction >> 1u), u = (d + 1) % 3, v = (d + 2) % 3;
   // Flip the base quad in U for negative faces to preserve outward winding.
-  vec2 corner = position.xy;
   if ((direction & 1u) == 0u) corner.x = 1.0 - corner.x;
   faceUV = corner * vec2(faceSize);
   p[u] += faceUV.x; p[v] += faceUV.y;
@@ -155,6 +169,38 @@ export function indexPackedOverview(root) {
       geometry.setAttribute('packedChunk', new THREE.BufferAttribute(chunks, 1));
       geometry.attributes.packedChunk.gpuType = THREE.IntType;
     }
+    mesh.geometry = geometry;
+    source.dispose();
+  }
+}
+
+// Large completed scenes can have millions of tiny instances. Draw a
+// continuous triangle stream from the packed records instead, preserving
+// chunk bounds, winding, texture payloads and the exact number of faces.
+export function batchFullDetail(root) {
+  for (const mesh of root.children) {
+    const source = mesh.geometry;
+    const count = source?.instanceCount;
+    if (!source?.isInstancedBufferGeometry || !(count >= 1024 && count <= 262144)) continue;
+    const quads = source.getAttribute('packedQuad')?.array;
+    if (!quads) continue;
+    const offsets = source.getAttribute('packedChunk')?.array;
+    const height = Math.ceil(count / 256);
+    const data = new Uint32Array(256 * height * 4);
+    for (let i = 0; i < count; ++i) {
+      data[4*i] = quads[2*i];
+      data[4*i+1] = quads[2*i+1];
+      if (offsets) data[4*i+2] = offsets[i];
+    }
+    const table = new THREE.DataTexture(data, 256, height, THREE.RGBAIntegerFormat, THREE.UnsignedIntType);
+    table.needsUpdate = true;
+    const geometry = new THREE.BufferGeometry();
+    geometry.boundingBox = source.boundingBox;
+    geometry.boundingSphere = source.boundingSphere;
+    geometry.setDrawRange(0, count * 6);
+    mesh.material.defines.QUAD_TABLE = 1;
+    mesh.material.uniforms.quadTable = { value: table };
+    mesh.material.addEventListener('dispose', () => table.dispose());
     mesh.geometry = geometry;
     source.dispose();
   }

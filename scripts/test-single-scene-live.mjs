@@ -58,10 +58,10 @@ try {
     await new Promise(resolve => setTimeout(resolve, 150));
     if (viewer.renderer.info.render.frame !== frame) throw new Error('Static scene kept redrawing');
     const grid = viewer.voxelizer?._voxelGrid;
-    return { textureMs, overview: viewer.voxelMeshes[0]?.userData.overviewActive ?? false,
+    return { textureMs,
       drawnTriangles: viewer.renderer.info.render.triangles, settings: ['radius','sse','res-fine'].map(id => +document.getElementById('single-scene-' + id).value),
       density: viewer.voxelMeshes[0]?.userData.resolution, gridSize: grid?.gridSize, loaded: viewer.gltfArray.length, voxels: viewer.voxelizer?.voxelCount,
-      packed: viewer.voxelMeshes[0]?.children.every(m => !!m.geometry.getAttribute('packedQuad')),
+      packed: viewer.voxelMeshes[0]?.children.every(m => !!(m.geometry.getAttribute('packedQuad') || m.material.uniforms?.quadTable)),
       gridSparse: !!viewer.voxelizer?._voxelGrid.sparse, stats: viewer.voxelizer?.stats,
       drawCalls: viewer.renderer.info.render.calls, drawingBuffer: [viewer.renderer.domElement.width, viewer.renderer.domElement.height] };
   });

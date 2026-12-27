@@ -121,7 +121,7 @@ try {
     const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
     gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     const drawn = pixels.some((value,i) => i%4 !== 3 && value !== pixels[i%4]);
-    return { drawn, overview: v.voxelMeshes[0].userData.overviewActive ?? false,
+    return { drawn,
       triangles: v.renderer.info.render.triangles, tiles:v.gltfArray.length, voxels:v.voxelizer.voxelCount, grid:v.voxelizer._voxelGrid.gridSize,
       density:v.voxelMeshes[0].userData.resolution, ms:v.voxelizer.stats.totalMs };
   });
@@ -130,18 +130,23 @@ try {
   assert.ok(scene.tiles > 0 && scene.tiles < tiles.size);
   assert.equal(scene.density,density);
   assert.ok(scene.voxels > 0);
-  // A density change can alter the draw budget, never the export grid.
-  if (scene.overview) await page.evaluate(() => {
+  assert.equal(await page.locator('#scene-full-detail, #scene-detail-row').count(), 0);
+  await page.evaluate(async () => {
     const v = window.singleSceneViewer, root = v.voxelMeshes[0];
-    const full = document.querySelector('#scene-full-detail');
     const grid = v.voxelizer._voxelGrid;
-    full.checked = true;
-    v.updateDetail();
-    if (!root.children.some(c => c.visible && !c.userData.overview) ||
-        root.children.some(c => c.visible && c.userData.overview)) throw new Error('Full detail selection failed');
-    full.checked = false;
-    v.updateDetail();
-    if (!root.userData.overviewActive || grid !== v.voxelizer._voxelGrid) throw new Error('Overview changed the grid');
+    const check = () => {
+      if (!root.visible || !root.children.length || root.children.some(c => !c.visible || c.userData.overview)
+          || v.scene.getObjectByName('buildingOverview') || grid !== v.voxelizer._voxelGrid)
+        throw new Error('Completed scene did not retain full detail');
+    };
+    check();
+    const position = v.camera.position.clone();
+    for (const scale of [.65, 1.2, 1]) {
+      v.camera.position.copy(position).sub(v.controls.target).multiplyScalar(scale).add(v.controls.target);
+      v.controls.update();
+      await new Promise(requestAnimationFrame);
+      check();
+    }
   });
   await page.check('#single-scene-confirm-no-photoreal');
   await page.check('#single-scene-confirm-rights');

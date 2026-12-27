@@ -23,6 +23,42 @@ try {
   await page.locator('#model-picker-btn').tap();
   await page.locator('[data-model="single-scene"]').tap();
   await page.waitForFunction(() => !!window.singleSceneViewer);
+  assert.equal(await page.locator('#scene-full-detail, #scene-detail-row').count(), 0);
+  // A partial last table row must not introduce extra faces or shift chunks.
+  await page.evaluate(async () => {
+    const THREE = await import('/node_modules/.vite/deps/three.js');
+    const { createPackedVoxelMesh, batchFullDetail } = await import('/src/packed-voxel-renderer.js');
+    const { renderer } = window.singleSceneViewer;
+    const count = 1025, quads = new Uint32Array(count * 2), chunkOffsets = new Uint32Array(count);
+    for (let i = 0; i < count; i++) {
+      quads[2*i] = (i & 31) | (((i >> 5) & 31) << 6) | (5 << 28);
+      quads[2*i+1] = 0xff0000 | (i * 37 & 65535);
+      chunkOffsets[i] = i >> 10;
+    }
+    const root = new THREE.Scene();
+    const mesh = createPackedVoxelMesh({ quads, chunkOffsets, quadCount: count, dimensions: [33,32,1],
+      bounds: { min: [0,0,0], max: [33,32,1] }, voxelSize: 1 });
+    root.add(mesh);
+    const camera = new THREE.OrthographicCamera(0,33,32,0,.1,10);
+    camera.position.z = 2;
+    const target = new THREE.WebGLRenderTarget(66,64);
+    const read = () => {
+      renderer.setRenderTarget(target);
+      renderer.render(root, camera);
+      const pixels = new Uint8Array(66*64*4);
+      renderer.readRenderTargetPixels(target,0,0,66,64,pixels);
+      if (renderer.info.render.triangles !== count*2) throw new Error('Incorrect full-detail triangle count');
+      return pixels;
+    };
+    const before = read();
+    batchFullDetail(root);
+    mesh.material.needsUpdate = true;
+    const after = read();
+    renderer.setRenderTarget(null);
+    if (!mesh.material.uniforms.quadTable || !after[2] || before.some((v,i) => v !== after[i]))
+      throw new Error('Full-detail batch pixels changed');
+    mesh.geometry.dispose(); mesh.material.dispose(); target.dispose();
+  });
   // Own procedural asset, never Earth-derived content. Exercise actual GLB loader.
   await page.evaluate(async () => {
     const THREE = await import('/node_modules/.vite/deps/three.js');
@@ -39,7 +75,7 @@ try {
   report.preview = await page.evaluate(() => {
     const v = window.singleSceneViewer;
     window.originalSingleMesh = v.voxelMeshes[0];
-    return { packed: v.voxelMeshes[0].children.every(m => !!m.geometry.getAttribute('packedQuad')),
+    return { packed: v.voxelMeshes[0].children.every(m => !!(m.geometry.getAttribute('packedQuad') || m.material.uniforms?.quadTable)),
       sparseGrid: !!v.voxelizer._voxelGrid.sparse, gridDense: !!v.voxelizer._voxelGrid.voxelCounts,
       gridBytes: v.voxelizer._voxelGrid.sparse.indices.byteLength + v.voxelizer._voxelGrid.sparse.colors.byteLength,
       voxels: v.voxelizer.voxelCount, render: { ...v.renderer.info.render }, pixelRatio: v.renderer.getPixelRatio() };

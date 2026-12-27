@@ -64,23 +64,7 @@ export class SingleSceneViewer {
 	this.gltfLoader = this._makeGLTFLoader(renderer);
 
 		this._invalidate = () => this.render();
-		this._detailRow = document.querySelector('#scene-detail-row');
-		this._detailStatus = document.querySelector('#scene-detail-status');
-		this._fullDetail = document.querySelector('#scene-full-detail');
-		this._fullDetail?.addEventListener('change', this._invalidate);
-		this._orbitChange = () => {
-			if (this.voxelMeshes[0]?.userData.overviewUnit) {
-				this._moving = true;
-				clearTimeout(this._settle);
-				this._settle = setTimeout(() => {
-					this._moving = false;
-					// Only draw again when stopping actually switches geometry.
-					if (this.updateDetail()) this.render();
-				}, 170);
-			}
-			this.render();
-		};
-		controls.addEventListener('change', this._orbitChange);
+		controls.addEventListener('change', this._invalidate);
 		document.addEventListener('visibilitychange', this._invalidate);
 		renderer.domElement.addEventListener('webglcontextrestored', this._invalidate);
 		this.resizeCanvas();
@@ -98,27 +82,6 @@ export class SingleSceneViewer {
 		return loader;
 	}
 
-	// Select a cheaper mesh only when its cells are close to pixel size or the
-	// camera is in motion. Both sets share the exact same world transform.
-	updateDetail() {
-		const root = this.voxelMeshes[0];
-		const unit = root?.userData.overviewUnit;
-		if (this._detailRow) this._detailRow.hidden = !unit || !root.visible;
-		if (!unit || !root.visible) return;
-		const distance = this.camera.position.distanceTo(this.controls.target);
-		const pixelSize = unit * this.renderer.domElement.height * this.camera.projectionMatrix.elements[5]
-			/ (2 * Math.max(.001, distance));
-		// A tall or high-DPI display can exceed the pixel threshold even at
-		// the initial camera fit. Keep the overview until the user zooms in.
-		const nearFit = distance >= this._fitDistance * .75;
-		const overview = !this._fullDetail?.checked && (this._moving || nearFit || pixelSize < 1.55);
-		if (root.userData.overviewActive === overview) return;
-		root.userData.overviewActive = overview;
-		for (const child of root.children) child.visible = !!child.userData.overview === overview;
-		if (this._detailStatus) this._detailStatus.textContent = overview ? 'Overview' : 'Full detail';
-		return true;
-	}
-
 	// OrbitControls has no damping. Coalesce interaction events into one frame
 	// and leave the last frame on screen while exporting or reading the UI.
 	render() {
@@ -126,7 +89,6 @@ export class SingleSceneViewer {
 		this._animationFrame = requestAnimationFrame(() => {
 			this._animationFrame = null;
 			if (this.destroyed || document.hidden) return;
-			this.updateDetail();
 			this.renderer.render(this.scene, this.camera);
 		});
 	}
@@ -259,7 +221,6 @@ export class SingleSceneViewer {
 		camera.position.copy(center).add(new THREE.Vector3(dist, dist * 0.4, dist));
 		controls.target.copy(center);
 		controls.update();
-		this._fitDistance = camera.position.distanceTo(controls.target);
 	}
 
 	async generateCombineGltf(onProgress, compress = false) {
@@ -324,10 +285,7 @@ export class SingleSceneViewer {
 		this.destroyed = true;
 		cancelAnimationFrame(this._animationFrame);
 		window.removeEventListener('resize', this._resize);
-		this.controls.removeEventListener('change', this._orbitChange);
-		clearTimeout(this._settle);
-		this._fullDetail?.removeEventListener('change', this._invalidate);
-		if (this._detailRow) this._detailRow.hidden = true;
+		this.controls.removeEventListener('change', this._invalidate);
 		document.removeEventListener('visibilitychange', this._invalidate);
 		this.renderer.domElement.removeEventListener('webglcontextrestored', this._invalidate);
 		this.controls.dispose(); this._voxelController?.terminate();
