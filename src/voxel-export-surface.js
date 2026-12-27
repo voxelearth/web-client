@@ -5,7 +5,7 @@ import { SparsePaletteStore } from './sparse-palette-store.js';
 const linear = c => Math.round(255 * (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4));
 const lut = Uint8Array.from({ length: 256 }, (_, i) => linear(i / 255));
 
-export function meshExportGrid(grid, blockGrid, options = {}) {
+function indexGrid(grid, blockGrid, options) {
   const { x: nx, y: ny, z: nz } = grid.gridSize;
   const store = new SparsePaletteStore(nx, ny, nz);
   if (blockGrid) {
@@ -30,8 +30,47 @@ export function meshExportGrid(grid, blockGrid, options = {}) {
     iterateVoxelSamples(grid, ({ x, y, z, r, g, b }) => store.set(x, y, z,
       0xff000000 | linear(r) | (linear(g) << 8) | (linear(b) << 16)));
   }
+  return store;
+}
+
+export function meshExportGrid(grid, blockGrid, options = {}) {
+  const store = indexGrid(grid, blockGrid, options);
   const origin = Array.isArray(grid.bbox.min) ? grid.bbox.min : [grid.bbox.min.x, grid.bbox.min.y, grid.bbox.min.z];
   return meshVoxelChunks(store, { origin, voxelSize: grid.unit.x, ...options });
+}
+
+// Let the GLB writer finish a page between chunks. The mesher is synchronous,
+// so expose a resumable iterator that stops as soon as the writer needs room.
+// Keep the complete neighbor map for seam culling, but release each chunk's
+// colors and cell indices after its sweep. Only its boundary bits are reused.
+export async function streamExportQuads(grid, blockGrid, options, needsDrain, drain) {
+  const store = indexGrid(grid, blockGrid, options);
+  const total = store.chunks.size;
+  const iterator = store.chunks.values();
+  let processed = 0;
+  const view = {
+    indexer: store.indexer,
+    loadRows: store.loadRows.bind(store),
+    chunks: {
+      size: total,
+      *values() {
+        for (const chunk of iterator) {
+          yield chunk;
+          chunk.ids = chunk.cells = null;
+          processed++;
+          if (needsDrain()) break;
+        }
+      }
+    }
+  };
+  const callbacks = {
+    onQuad: options.onQuad,
+    onChunk: () => options.onChunk(processed, total)
+  };
+  while (processed < total) {
+    meshVoxelChunks(view, callbacks);
+    if (needsDrain()) await drain(processed / total);
+  }
 }
 
 export function buildVoxelExportSurface(grid, blockGrid = null) {

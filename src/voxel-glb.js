@@ -1,7 +1,7 @@
 import { Matrix4 } from 'three';
-import { zipGlbParts } from './glb-archive.js';
+import { createGlbArchive } from './glb-archive.js';
 import { BLOCKS } from './assignToBlocksForGLB.js';
-import { meshExportGrid } from './voxel-export-surface.js';
+import { streamExportQuads } from './voxel-export-surface.js';
 
 // All batches share one index pattern. Keep the largest vertex below 65535,
 // which glTF reserves for primitive restart in UNSIGNED_SHORT accessors.
@@ -13,12 +13,16 @@ function checkLength(length) {
 
 // Batches and images become immutable Blob parts as soon as they're ready.
 // No second scene graph, duplicate index streams, or final contiguous buffer.
-export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes = 0xfe000000, compress = false) {
+export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes, compress = false) {
   const byMaterial = new Map();
   // Each material has its own growable vertex buffer. Use the full 16-bit
   // range for small palettes, but keep the working set bounded on city scenes.
   const materials = blocks?.palette.length ?? 1;
   const limit = materials <= 8 ? MAX_QUADS : materials <= 32 ? 4096 : 2048;
+  // Keep ordinary downloads as single GLBs. For very large captures use
+  // smaller independently loadable parts before hitting browser Blob limits.
+  const samples = blocks?.data.length ?? grid.sparse?.indices.length ?? 0;
+  pageBytes ??= samples > 40_000_000 ? 128 * 1024 ** 2 : 1152 * 1024 ** 2;
   const pages = [[]];
   let pageSize = 0;
   const stride = blocks ? 5 : 4;
@@ -101,32 +105,40 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes 
 
   onProgress?.('Indexing voxel surfaces…', 0);
   let last = -1;
-  meshExportGrid(grid, blocks, {
+  let archive;
+  async function drain(fraction) {
+    // A stored ZIP would retain the size problem of the raw GLB. Compress
+    // multipart downloads even when the single-file option was left raw.
+    archive ??= await createGlbArchive(true);
+    while (pages.length > 1) {
+      const page = pages.shift();
+      onProgress?.('Compressing GLB parts…', .08 + fraction * .9);
+      await archive.add(await encodePage(page, blocks, matrix));
+    }
+  }
+  await streamExportQuads(grid, blocks, {
     onQuad,
     onIndex: fraction => onProgress?.('Indexing voxel surfaces…', fraction * .08),
     onChunk(index, total) {
       const fraction = index / total;
       if (fraction - last >= .01) {
         last = fraction;
-        onProgress?.('Meshing voxel surfaces…', .08 + fraction * (blocks ? .72 : .88));
+        onProgress?.('Meshing voxel surfaces…', .08 + fraction * (archive ? .9 : blocks ? .72 : .88));
       }
     },
-  });
+  }, () => pages.length > 1, drain);
   if (!byMaterial.size) throw new Error('No visible voxels to export');
   for (const batch of byMaterial.values()) {
     flush(batch);
     batch.positions = batch.words = null;
   }
-  if (!compress && pages.length === 1) return encodePage(pages[0], blocks, matrix, onProgress);
-
-  // A GLB has a 32-bit file length. Keep all parts in the original coordinate
-  // system and stream a ZIP64 container instead of truncating any faces.
-  const start = blocks ? .8 : .96;
-  return zipGlbParts(pages.length, async i => {
-    const file = await encodePage(pages[i], blocks, matrix);
-    pages[i] = null;
-    return file;
-  }, (i, fraction) => onProgress?.(compress ? 'Compressing GLB' : 'Archiving GLB parts', start + (1 - start) * (i + fraction) / pages.length), compress);
+  if (pages.length > 1) await drain(1);
+  if (!archive && !compress) return encodePage(pages[0], blocks, matrix, onProgress);
+  const start = archive ? .98 : blocks ? .8 : .96;
+  archive ??= await createGlbArchive(true);
+  await archive.add(await encodePage(pages[0], blocks, matrix),
+    fraction => onProgress?.('Compressing GLB', start + (1 - start) * fraction));
+  return archive.close();
 }
 
 async function encodePage(page, blocks, matrix, onProgress) {

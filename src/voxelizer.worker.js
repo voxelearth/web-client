@@ -1,4 +1,4 @@
-import { SparseHits } from './sparse-hits.js';
+import { SparseHits, UniformHits } from './sparse-hits.js';
 import { SparsePaletteStore } from './sparse-palette-store.js';
 import { createVoxelTextureSampler } from './voxel-texture-sampler.js';
 import { batchPackedVoxelChunks } from './packed-voxel-batching.js';
@@ -886,7 +886,7 @@ export class WorkerVoxelizer {
             if (this.method === '3d-sat') {
                 this.#cpuRasterize3DSAT();
             } else {
-                this.#cpuRasterize2D5(); // Default: 2.5D scan converter
+                this.#cpuRasterize2D5(modelData); // Default: 2.5D scan converter
             }
             rasterMs = nowMs() - rasterStartedAt;
 
@@ -2068,11 +2068,20 @@ export class WorkerVoxelizer {
         };
     }
 
-    #cpuRasterize2D5() {
+    #cpuRasterize2D5(modelData) {
         const NX = this.grid.x | 0, NY = this.grid.y | 0, NZ = this.grid.z | 0;
         const total = NX * NY * NZ;
 
-        const voxelHits = createHitStore(total, this.hitStoreMode);
+        // Occupancy is sufficient only when every possible winner would
+        // emit the same color. Preserve nearest-hit sampling for all maps,
+        // vertex colors, different flat colors and explicit store overrides.
+        const firstMat = modelData.materials[0];
+        const uniform = this.renderMode === 'packed' && this.needGrid &&
+            total > DENSE_HIT_STORE_MAX_VOXELS && this.hitStoreMode === 'auto' &&
+            !modelData.hasVertexColors && firstMat && modelData.materials.every(mat =>
+                !mat.map && !mat.emissiveMap && !mat.alphaMap && !mat.vertexColors &&
+                mat.color === firstMat.color && mat.emissive === firstMat.emissive);
+        const voxelHits = uniform ? new UniformHits(NX, NY) : createHitStore(total, this.hitStoreMode);
         // All slices use the global frame. Keep a one-cell neighbor slab for
         // hidden faces, but give each chunk to exactly one worker.
         const chunks = Math.ceil(NZ / 32);
@@ -2182,7 +2191,10 @@ export class WorkerVoxelizer {
                         const delta = W - (wIdx + 0.5);
                         if (wIdx >= 0 && wIdx < depth) {
                             const index = flat + wIdx * strideW;
-                            if (index >= lo && index < hi) voxelHits.setIfCloser(index, t, delta * delta * distScale);
+                            if (index >= lo && index < hi) {
+                                if (uniform) voxelHits.setProjected(wAxis, u, v, wIdx);
+                                else voxelHits.setIfCloser(index, t, delta * delta * distScale);
+                            }
                         }
 
                         // Include the adjacent slice near a cell boundary.
@@ -2192,7 +2204,10 @@ export class WorkerVoxelizer {
                             if (w2 >= 0 && w2 < depth) {
                                 const diff = W - (w2 + 0.5);
                                 const index = flat + w2 * strideW;
-                                if (index >= lo && index < hi) voxelHits.setIfCloser(index, t, diff * diff * distScale);
+                                if (index >= lo && index < hi) {
+                                    if (uniform) voxelHits.setProjected(wAxis, u, v, w2);
+                                    else voxelHits.setIfCloser(index, t, diff * diff * distScale);
+                                }
                             }
                         }
                     }
@@ -2381,11 +2396,14 @@ export class WorkerVoxelizer {
         ? new Uint32Array(this.triMats.length) : null;
       let at = 0;
       const slice = this.slice && this.sliceBounds;
+      const planeStride = NX * NY;
+      let lastTriangle = -1, d00, d01, d11, denom;
       const processVoxelHit = (lin, triId) => {
         if (packedGrid && !(at & 16383)) this.progress?.('Sampling voxel colors', .4 + .32 * at / voxelHits.size);
-        const gx = lin % NX;
-        const gy = Math.floor(lin / NX) % NY;
-        const gz = Math.floor(lin / (NX*NY));
+        const gz = Math.floor(lin / planeStride);
+        const planeOffset = lin - gz * planeStride;
+        const gy = Math.floor(planeOffset / NX);
+        const gx = planeOffset - gy * NX;
         if (slice && (gz < slice.first || gz >= slice.end)) {
           paletteStore.set(gx, gy, gz, 0xffffffff);
           return;
@@ -2408,14 +2426,22 @@ export class WorkerVoxelizer {
           return;
         }
 
-        // sample color for voxel center using triangle triId
-        const i0 = this.indices[triId*3], i1 = this.indices[triId*3+1], i2 = this.indices[triId*3+2];
-        v .fromArray(this.positions, i0*3);
-        v1.fromArray(this.positions, i1*3);
-        v2.fromArray(this.positions, i2*3);
-        uv0.fromArray(this.uvs, i0*2);
-        uv1.fromArray(this.uvs, i1*2);
-        uv2.fromArray(this.uvs, i2*2);
+        // Neighboring hits often come from the same triangle. Reuse the
+        // vertex data and Gram matrix, but always sample each voxel's own UV.
+        if (triId !== lastTriangle) {
+          lastTriangle = triId;
+          const i0 = this.indices[triId*3], i1 = this.indices[triId*3+1], i2 = this.indices[triId*3+2];
+          v.fromArray(this.positions, i0*3);
+          v1.fromArray(this.positions, i1*3);
+          v2.fromArray(this.positions, i2*3);
+          uv0.fromArray(this.uvs, i0*2);
+          uv1.fromArray(this.uvs, i1*2);
+          uv2.fromArray(this.uvs, i2*2);
+          e0.subVectors(v1, v);
+          e1.subVectors(v2, v);
+          d00 = e0.dot(e0); d01 = e0.dot(e1); d11 = e1.dot(e1);
+          denom = d00 * d11 - d01 * d01;
+        }
 
         center.set(
           bboxMinX + (gx + 0.5) * voxelSize,
@@ -2424,12 +2450,8 @@ export class WorkerVoxelizer {
         );
 
         // barycentric at center (fallback to closest point)
-        e0.subVectors(v1, v);
-        e1.subVectors(v2, v);
         ep.subVectors(center, v);
-        const d00 = e0.dot(e0), d01 = e0.dot(e1), d11 = e1.dot(e1);
         const d20 = ep.dot(e0), d21 = ep.dot(e1);
-        const denom = d00 * d11 - d01 * d01;
         let u_b = 0.33, v_b = 0.33, w_b = 0.34;
         if (Math.abs(denom) > 1e-9) {
           const inv = 1.0 / denom;
@@ -2514,7 +2536,16 @@ export class WorkerVoxelizer {
         paletteStore.set(gx, gy, gz, best + 1); // store +1 to distinguish 0 = empty
       };
 
-      if (voxelHits.packedHits) {
+      if (voxelHits instanceof UniformHits) {
+        const id = flatMaterialCache[0].paletteId;
+        voxelHits.drain((x, y, z) => {
+          paletteStore.set(x, y, z, id);
+          if (slice && (z < slice.first || z >= slice.end)) return;
+          indices[at] = x + NX * (y + NY * z);
+          colors[at++] = id;
+          if (!(at & 65535)) this.progress?.('Sampling voxel colors', .4 + .32 * at / voxelHits.size);
+        });
+      } else if (voxelHits.packedHits) {
         const hits = voxelHits.packedHits;
         for (let i = 0; i < hits.length; i += 2) processVoxelHit(hits[i], hits[i + 1]);
       } else if (voxelHits.mode === 'dense') {

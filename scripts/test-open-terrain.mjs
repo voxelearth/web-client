@@ -13,11 +13,12 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 const density = Number(process.env.VOXEL_DENSITY || 256);
 const target = process.env.VOXEL_BASE_URL;
 const radius = Number(process.env.VOXEL_RADIUS || 520);
-assert.ok(radius >= 20 && radius <= 1000, 'USGS fixture covers radii up to 1000 m');
+assert.ok(radius >= 20 && radius <= 2000, 'USGS fixture covers radii up to 2000 m');
 const lat = 37.755, lon = -122.447;
-const span = radius > 650 ? 480 : 320;
+const span = radius > 1100 ? 800 : radius > 650 ? 480 : 320;
 const width = span + 1;
-const bbox = span === 480 ? '-122.462,37.743,-122.432,37.767' : '-122.457,37.747,-122.437,37.763';
+const bbox = span === 800 ? '-122.472,37.735,-122.422,37.775'
+  : span === 480 ? '-122.462,37.743,-122.432,37.767' : '-122.457,37.747,-122.437,37.763';
 const source = `https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=${bbox}&bboxSR=4326&imageSR=4326&format=tiff&pixelType=F32&compression=NONE&size=${width},${width}&adjustAspectRatio=false&f=image`;
 const response = await fetch(source, { signal: AbortSignal.timeout(60000) });
 assert.ok(response.ok, 'USGS returned ' + response.status);
@@ -37,7 +38,7 @@ assert.ok(tw && th && offsets);
 function point(x, y) {
   const tile = Math.floor(x/tw) + Math.ceil(width/tw) * Math.floor(y/th);
   const height = tiff.readFloatLE(tiff.readUInt32LE(offsets + tile * 4) + ((y % th) * tw + x % tw) * 4);
-  assert.ok(height > 0 && height < 500, 'Missing or invalid San Francisco elevation');
+  assert.ok(height > -50 && height < 500, 'Missing or invalid San Francisco elevation');
   const phi = (lat + (span/2-y)*(.016*span/320)/width) * Math.PI/180;
   const lambda = (lon + (x-span/2)*(.020*span/320)/width) * Math.PI/180;
   const e2 = 0.00669437999014, n = 6378137 / Math.sqrt(1 - e2 * Math.sin(phi)**2);
@@ -77,7 +78,7 @@ let browser;
 try {
   browser = await chromium.launch({ downloadsPath: process.env.VOXEL_DOWNLOAD_DIR ? resolve(process.env.VOXEL_DOWNLOAD_DIR) : undefined, args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu'] });
   const page = await browser.newPage({ serviceWorkers:'block', viewport:{width:960,height:640} });
-  page.setDefaultTimeout(90000);
+  page.setDefaultTimeout(300000);
   const errors = [];
   page.on('pageerror', e => { errors.push(e.message); console.error(e.message); });
   let capture = false;
@@ -186,6 +187,7 @@ try {
         const doc = JSON.parse(json.toString());
         const primitives = doc.meshes.flatMap(mesh => mesh.primitives);
         assert.ok(primitives.length);
+        if (type === 'original') assert.equal(doc.meshes.length, scene.tiles);
         for (const view of doc.bufferViews) {
           assert.ok((view.byteOffset || 0) + view.byteLength <= doc.buffers[view.buffer].byteLength);
         }

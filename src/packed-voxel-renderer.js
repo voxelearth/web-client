@@ -111,6 +111,55 @@ export function createPackedVoxelMesh(chunk) {
   return mesh;
 }
 
+// Drawing tens of thousands of four-vertex instances has high per-instance
+// overhead on some WebGL drivers. For the small, frequently redrawn overview,
+// index the same corners in one continuous vertex stream per batch. Preserve
+// packed payloads, shaders and atlas lookups exactly. Cap extra buffers at
+// 16 MiB per overview; the full-resolution mesh always stays instanced.
+export function indexPackedOverview(root) {
+  let budget = 16 * 1024 * 1024;
+  for (const mesh of root.children) {
+    const source = mesh.geometry;
+    if (!source?.isInstancedBufferGeometry) continue;
+    const descriptors = source.getAttribute('packedQuad')?.array;
+    const offsets = source.getAttribute('packedChunk')?.array;
+    const count = source.instanceCount;
+    if (!descriptors || count < 256 || count * 84 > budget) continue;
+    budget -= count * 84;
+    const corners = new Uint8Array(count * 12);
+    corners.set(source.getAttribute('position').array);
+    for (let n = 12; n < corners.length; n *= 2) corners.copyWithin(n, 0, n);
+    const packed = new Uint32Array(count * 8);
+    const chunks = offsets ? new Uint32Array(count * 4) : null;
+    const indices = count < 16384 ? new Uint16Array(count * 6) : new Uint32Array(count * 6);
+    for (let q = 0; q < count; q++) {
+      const i = q * 6, v = q * 4;
+      indices[i] = indices[i + 3] = v;
+      indices[i + 1] = v + 1;
+      indices[i + 2] = indices[i + 4] = v + 2;
+      indices[i + 5] = v + 3;
+      for (let j = v; j < v + 4; j++) {
+        packed[2*j] = descriptors[2*q];
+        packed[2*j + 1] = descriptors[2*q + 1];
+        if (chunks) chunks[j] = offsets[q];
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.boundingBox = source.boundingBox;
+    geometry.boundingSphere = source.boundingSphere;
+    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+    geometry.setAttribute('position', new THREE.BufferAttribute(corners, 3));
+    geometry.setAttribute('packedQuad', new THREE.BufferAttribute(packed, 2));
+    geometry.attributes.packedQuad.gpuType = THREE.IntType;
+    if (chunks) {
+      geometry.setAttribute('packedChunk', new THREE.BufferAttribute(chunks, 1));
+      geometry.attributes.packedChunk.gpuType = THREE.IntType;
+    }
+    mesh.geometry = geometry;
+    source.dispose();
+  }
+}
+
 export function setPackedVoxelTextures(root, resources, enabled) {
   const active = !!(enabled && resources);
   root.traverse(node => {

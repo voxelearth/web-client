@@ -100,3 +100,63 @@ export class SparseHits {
 
   drain(visit) { this.forEach(visit, true); }
 }
+
+// If every triangle produces the same packed color, the identity and distance
+// of the winning triangle are irrelevant. Allocate one bit per cell only in
+// occupied 32³ chunks. Iterating set bits in chunk order keeps the subsequent
+// palette writes local and avoids decoding a 64-bit address for every hit.
+export class UniformHits {
+  mode = 'sparse';
+  chunks = new Map();
+  size = 0;
+  lastKey = -1;
+  last = null;
+
+  constructor(nx, ny) {
+    this.sx = Math.ceil(nx / 32);
+    this.sy = Math.ceil(ny / 32);
+  }
+
+  setProjected(axis, u, v, w) {
+    // Dominant axis W and its cyclic U,V axes match the 2.5D scan.
+    const x = axis === 0 ? w : axis === 1 ? v : u;
+    const y = axis === 0 ? u : axis === 1 ? w : v;
+    const z = axis === 0 ? v : axis === 1 ? u : w;
+    const cx = x >>> 5, cy = y >>> 5, cz = z >>> 5;
+    const key = cx + this.sx * (cy + this.sy * cz);
+    let rows = this.last;
+    if (key !== this.lastKey) {
+      rows = this.chunks.get(key);
+      if (!rows) {
+        rows = new Uint32Array(1024);
+        this.chunks.set(key, rows);
+      }
+      this.lastKey = key;
+      this.last = rows;
+    }
+    const row = (y & 31) | ((z & 31) << 5);
+    const bit = 1 << (x & 31);
+    if (rows[row] & bit) return;
+    rows[row] |= bit;
+    this.size++;
+  }
+
+  drain(visit) {
+    for (const [key, rows] of this.chunks) {
+      const bx = (key % this.sx) * 32;
+      const by = (Math.floor(key / this.sx) % this.sy) * 32;
+      const bz = Math.floor(key / (this.sx * this.sy)) * 32;
+      for (let row = 0; row < rows.length; row++) {
+        let bits = rows[row];
+        while (bits) {
+          visit(bx + 31 - Math.clz32(bits & -bits), by + (row & 31), bz + (row >>> 5));
+          bits &= bits - 1;
+        }
+      }
+      this.chunks.delete(key);
+    }
+    this.lastKey = -1;
+    this.last = null;
+    this.size = 0;
+  }
+}

@@ -151,3 +151,14 @@ console.log('Export: greedy surfaces, repeated UVs, occupied bounds, Minecraft r
   const out = await writeMcfunction(sample, { asBlob: true, origin });
   assert.equal(await out.text(), generateMcfunction(sample, origin));
 }
+
+for (const input of [blocks, {size:{x:10000,y:1000,z:1000},indices:Float64Array.of(1,2,9999999999,5000000000,17),data:new Int16Array(5),palette:['stone']}]) {
+  const zipped = await writeMcfunctionZip(input, { asBlob:true, commandsPerPart: Math.ceil(input.data.length/3) });
+  const parts = new ZipReader(new BlobReader(zipped), {useWebWorkers:false});
+  const members = await parts.getEntries();
+  assert.deepEqual(members.map(m=>m.filename),['structure-0001.mcfunction','structure-0002.mcfunction','structure-0003.mcfunction']);
+  const decoded = [];
+  for (const entry of members) decoded.push(new TextDecoder().decode(await entry.getData(new Uint8ArrayWriter(), {checkSignature:true})));
+  await parts.close();
+  assert.equal(decoded.join('\n'), await (await writeMcfunction(input, { asBlob:true })).text());
+}

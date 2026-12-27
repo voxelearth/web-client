@@ -29,7 +29,9 @@ most terrain the extra storage is six bytes per occupied voxel, with no fixed
 Sponge and MCEdit schematics include air, so these formats take longer for
 wide, thin captures. Their writers bucket occupied positions by output slab,
 then stream at most 1,048,576 cells at a time through gzip. MCFunction emits
-UTF-8 commands in batches of up to 1 MiB. The completed file still needs browser storage.
+UTF-8 commands in batches of up to 1 MiB. Above 30 million grid entries, both MCFunction options produce a ZIP with
+numbered files of up to four million entries each. Run them in order from
+the same position. The completed file still needs browser storage.
 Minecraft and import tools can impose smaller placement or command limits.
 
 If a schematic exceeds 32,767 blocks on any axis or its NBT byte array would
@@ -63,7 +65,7 @@ reads the requested grid. At 1,500 or higher, the 2.5D scan can run in two to
 four workers depending on browser memory and CPU hints. Each worker owns
 whole chunks and samples one adjacent layer to avoid internal faces.
 
-Set VOXEL_RADIUS to 1000 to cover a 1 km radius with the expanded USGS fixture.
+Set VOXEL_RADIUS to 2000 to test a 2 km radius with the expanded USGS fixture.
 Set VOXEL_GLB_ZIP to 1 to exercise compressed GLB downloads.
 Set VOXEL_DENSITY to 512 or 1024 for the live and open-terrain tests. Set
 VOXEL_BASE_URL to test an existing deployment. The open-terrain test routes
@@ -173,8 +175,9 @@ model and saves a download. `npm run test:progress` checks the responsive UI.
 ## Remaining limits
 
 The worker retains one grid copy for repeated exports. Browser storage, memory,
-and downstream import limits still apply. Voxel GLB batches split at about
-4 GiB. Original imagery uses Three.js on the main thread and batches visible
+and downstream import limits still apply. Voxel GLB downloads automatically switch to compressed ZIP64 parts when
+the vertex data exceeds 1,152 MiB, or 128 MiB for grids over 40 million samples.
+Load all parts at their stored transforms. Original imagery uses Three.js on the main thread and batches visible
 tiles at an estimated 512 MiB of decoded data. One unusually large source
 tile can exceed browser memory. Split GLBs share the same coordinate system.
 Physical phone performance will vary with the scene and available memory.

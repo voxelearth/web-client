@@ -1,5 +1,5 @@
 import { setExportBlockPalette, buildBlockGrid, writeMcfunction, writeSpongeSchem, writeMCEditSchematic } from './assignToBlocksForGLB.js';
-import { writeStructureGrid, writeMcfunctionZip } from './structure-export.js';
+import { MAX_COMMANDS, writeStructureGrid, writeMcfunctionZip } from './structure-export.js';
 import { writeVoxelGlb } from './voxel-glb.js';
 
 const writers = new Map([
@@ -33,7 +33,8 @@ self.onmessage = async ({ data }) => {
       blocks = buildBlockGrid(grid, { onProgress: match });
     }
     const encode = (message, f) => report(message, split + f * (1 - split));
-    const label = format === 'mcfunction-zip' ? 'Compressing commands' : glb ? 'Building GLB' : `Writing .${format}`;
+    const zippedCommands = format === 'mcfunction-zip' || (format === 'mcfunction' && blocks.data.length > MAX_COMMANDS);
+    const label = zippedCommands ? 'Compressing commands' : glb ? 'Building GLB' : `Writing .${format}`;
     encode(label, 0);
     const result = glb
       ? await writeVoxelGlb(grid, color ? null : blocks, matrix, encode, undefined, data.compress)

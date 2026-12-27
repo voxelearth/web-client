@@ -48,6 +48,7 @@ function cloneSerializedModel(template) {
       materials: mesh.materials.slice(),
       matrixWorld: mesh.matrixWorld.slice(),
     })),
+    hasVertexColors: template.hasVertexColors,
     materials: clonePlain(template.materials),
     imageDatas: template.imageDatas.map(([uuid, imageData]) => [
       uuid,
@@ -107,6 +108,7 @@ export function serializeModel(model, { preRotateYDeg = 0, cache = true } = {}) 
   }
 
   const meshes        = [];
+  let hasVertexColors = false;
   const materialStore = new Map();   // uuid → serialised material
   const imageStore    = new Map();   // uuid → ImageData
 
@@ -117,6 +119,7 @@ export function serializeModel(model, { preRotateYDeg = 0, cache = true } = {}) 
 
     /* ── materials & textures ───────────────────────────────────── */
     const mats = Array.isArray(o.material) ? o.material : [o.material];
+    hasVertexColors ||= !!o.geometry.attributes.color || mats.some(m => m?.vertexColors);
     for (const mat of mats) {
       if (!mat || materialStore.has(mat.uuid)) continue;
 
@@ -211,7 +214,7 @@ export function serializeModel(model, { preRotateYDeg = 0, cache = true } = {}) 
   }
 
   const serialized = {
-    meshes,
+    meshes, hasVertexColors,
     materials  : Array.from(materialStore.values()),
     imageDatas : Array.from(imageStore.entries()),     // [uuid, ImageData]
     bbox       : { min: bbox.min.toArray(), max: bbox.max.toArray() }

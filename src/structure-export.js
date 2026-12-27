@@ -90,9 +90,10 @@ function* structureChunks({ size, palette, data, indices }, { dataVersion = 3955
     for (let at = 0; at < bytes.length; at += 36, j++) {
       while (data[j] < 0) j++;
       const i = indices ? indices[j] : j;
-      view.setInt32(at + 11, i % size.x);
-      view.setInt32(at + 15, Math.floor(i / size.x) % size.y);
-      view.setInt32(at + 19, Math.floor(i / (size.x * size.y)));
+      const row = Math.floor(i / size.x), z = Math.floor(row / size.y);
+      view.setInt32(at + 11, i - row * size.x);
+      view.setInt32(at + 15, row - z * size.y);
+      view.setInt32(at + 19, z);
       view.setInt32(at + 31, data[j]);
       // The final zero-initialized byte closes the block compound.
     }
@@ -112,7 +113,7 @@ function* commands({ size, data, indices, palette }, { origin = { x: 0, y: 0, z:
   const names = palette.map(name => ' minecraft:' + name);
   // Reuse text for repeated coordinates. Cap the lookup even when only two
   // blocks span an enormous range, with direct formatting beyond that range.
-  const axis = (n, from, prefix) => Array.from({ length: Math.min(n, 4096, data.length) }, (_, i) => prefix + (from + i));
+  const axis = (n, from, prefix) => Array.from({ length: Math.min(n, 65536, data.length) }, (_, i) => prefix + (from + i));
   const xs = axis(size.x, origin.x, 'setblock ~');
   const ys = axis(size.y, origin.y, ' ~');
   const zs = axis(size.z, origin.z, ' ~');
@@ -143,21 +144,21 @@ export function generateMcfunction(grid, origin) {
 
 // Browser downloads write cached UTF-8 fragments straight into bounded
 // buffers. Avoid millions of temporary JS strings and a second UTF-8 pass.
-function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0, z: 0 }, onProgress }) {
+function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0, z: 0 }, onProgress, denseOffset = 0 }) {
   const enc = new TextEncoder();
   const names = palette.map(name => enc.encode(' minecraft:' + name));
-  const axis = (n, base, prefix) => Array.from({ length: Math.min(n, 4096, data.length) },
+  const axis = (n, base, prefix) => Array.from({ length: Math.min(n, 65536, data.length) },
     (_, i) => enc.encode(prefix + (base + i)));
   const xs = axis(size.x, origin.x, 'setblock ~');
   const ys = axis(size.y, origin.y, ' ~');
   const zs = axis(size.z, origin.z, ' ~');
-  const plane = size.x * size.y;
   const capacity = Math.min(1 << 20, Math.max(4096, data.length * 64));
   let out = new Uint8Array(capacity), pos = 0, first = true;
   for (let j = 0; j < data.length; j++) {
     if (data[j] < 0) continue;
-    const i = indices ? indices[j] : j;
-    const x = i % size.x, y = Math.floor(i / size.x) % size.y, z = Math.floor(i / plane);
+    const i = indices ? indices[j] : denseOffset + j;
+    const row = Math.floor(i / size.x), z = Math.floor(row / size.y);
+    const x = i - row * size.x, y = row - z * size.y;
     const a = xs[x] ?? enc.encode('setblock ~' + (origin.x + x));
     const b = ys[y] ?? enc.encode(' ~' + (origin.y + y));
     const c = zs[z] ?? enc.encode(' ~' + (origin.z + z));
@@ -179,21 +180,42 @@ function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0
   if (pos) yield out.subarray(0, pos);
 }
 
+// Avoid a single multi-GiB text Blob. Numbered members share one origin.
+export const MAX_COMMANDS = 30_000_000;
 export function writeMcfunction(grid, options = {}) {
   volume(grid);
+  if (options.asBlob && grid.data.length > MAX_COMMANDS) return writeMcfunctionZip(grid, options);
   return collect(commandBytes(grid, options), options, false);
 }
 
-// Compress commands as they are generated. Avoid creating the full raw
-// download first, which can exhaust a browser's temporary storage.
 export async function writeMcfunctionZip(grid, options = {}) {
   volume(grid);
   const { BlobWriter, ZipWriter } = await import('@zip.js/zip.js');
   const zip = new ZipWriter(new BlobWriter('application/zip'), {
     zip64: true, level: 1, useWebWorkers: false
   });
-  await zip.add('structure.mcfunction', chunkStream(commandBytes(grid, options)));
+  const length = grid.data.length;
+  const limit = options.commandsPerPart ?? (length > MAX_COMMANDS ? 4000000 : Math.max(length, 1));
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid command batch size');
+  const count = Math.max(1, Math.ceil(length / limit));
+  // Bound parallel compression to two members. Preserve insertion order.
+  for (let i = 0; i < count; i += 2) {
+    const progress = [0, 0], jobs = [];
+    for (let k = 0; k < 2 && i + k < count; k++) {
+      const start = (i + k) * limit, end = Math.min(length, start + limit);
+      const part = { ...grid, data: grid.data.subarray(start, end),
+        indices: grid.indices?.subarray(start, end) };
+      const name = count === 1 ? 'structure.mcfunction' :
+        'structure-' + String(i + k + 1).padStart(4, '0') + '.mcfunction';
+      const chunks = commandBytes(part, { origin: options.origin, denseOffset: start, onProgress(f) {
+        progress[k] = f;
+        options.onProgress?.((i + progress[0] + progress[1]) / count);
+      } });
+      jobs.push(zip.add(name, chunkStream(chunks), { bufferedWrite: count > 1 }));
+    }
+    await Promise.all(jobs);
+    options.onProgress?.(Math.min(i + 2, count) / count);
+  }
   const file = await zip.close();
-  options.onProgress?.(1);
   return options.asBlob ? file : new Uint8Array(await file.arrayBuffer());
 }

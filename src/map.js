@@ -17,7 +17,7 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 
 import { voxelizeModel, WEBGPU_WORKER_POOL_SIZE, invalidateSerializedModel } from './voxelize-model.js';
 import { VoxelLodCache, selectVoxelLod, projectedVoxelDemand } from './voxel-lod.js';
-import { setPackedVoxelTextures } from './packed-voxel-renderer.js';
+import { indexPackedOverview, setPackedVoxelTextures } from './packed-voxel-renderer.js';
 import { fetchEarthResource } from './earth-fetch.js';
 import { downloadExport } from './voxel-export.js';
 import { initializeMobileUI, mobileDevice, renderPixelRatio } from './mobile-ui.js';
@@ -638,7 +638,10 @@ class HUD {
           if (viewer.destroyed || viewer !== window.singleSceneViewer) return;
 
           // Mirror global Vox/MC state into Single Scene and pre-bake if needed
-          tileSlider.max = tileSlider.value = viewer.gltfArray.length - 1;
+          // Range inputs clamp on assignment. Expand the range before setting
+          // the value or larger captures silently hide later tiles in GLB.
+          tileSlider.max = viewer.gltfArray.length - 1;
+          tileSlider.value = tileSlider.max;
           this._logSingleScene(`Loaded ${viewer.gltfArray.length} of ${urls.length} tiles`);
           await this.syncSingleSceneToGlobalVoxState(true);
           if (viewer.destroyed || viewer !== window.singleSceneViewer) return;
@@ -952,6 +955,7 @@ class HUD {
     }).then(result => {
       const mesh = result.voxelMesh;
       if (stale() || canceled || !mesh?.children.length) { dispose(mesh); return; }
+      indexPackedOverview(mesh);
       preview = mesh;
       if (!old && state.vox) {
         mesh.applyMatrix4(Mreb);

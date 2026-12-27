@@ -1181,7 +1181,8 @@ export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress } = 
     // Bounds do not need color conversion. Stop as soon as all six limits are hit.
     for (let j = 0; j < packed.indices.length; j++) {
       const i = packed.indices[j];
-      include(i % nx, Math.floor(i / nx) % ny, Math.floor(i / (nx * ny)));
+      const row = Math.floor(i / nx), z = Math.floor(row / ny);
+      include(i - row * nx, row - z * ny, z);
       if (min.x === 0 && min.y === 0 && min.z === 0 && max.x === nx-1 && max.y === ny-1 && max.z === nz-1) break;
     }
     count = packed.indices.length;
@@ -1232,7 +1233,11 @@ export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress } = 
       const key = lo[r] | (mid[g] << 5) | (lo[b] << 11);
       const p = cache[key] >= 0 ? cache[key] : match(key, lut[r], lut[g], lut[b]);
       const i = packed.indices[j];
-      const at = sameFrame ? i : local(i % nx, Math.floor(i / nx) % ny, Math.floor(i / (nx * ny)));
+      let at = i;
+      if (!sameFrame) {
+        const row = Math.floor(i / nx), z = Math.floor(row / ny);
+        at = local(i - row * nx, row - z * ny, z);
+      }
       if (indices && !sameFrame) indices[j] = at;
       data[indices ? j : at] = p;
       if ((j & 65535) === 0) onProgress?.(.15 + .85 * j / count);
