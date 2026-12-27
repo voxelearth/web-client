@@ -1,5 +1,33 @@
 import { BLOCKS, initBlockData, getMinecraftBrightnessBias } from './assignToBlocksForGLB.js';
 
+// Copy a large sparse grid in short slices. Sending both buffers as
+// transferables avoids a second synchronous structured clone on the UI thread.
+// Retain the original arrays for cancellation, retries and preview consumers.
+async function sendGrid(worker, payload, isCurrent) {
+  const sparse = payload.grid?.sparse;
+  if (!sparse || sparse.indices.byteLength + sparse.colors.byteLength < 16 * 1024 * 1024) {
+    worker.postMessage(payload);
+    return;
+  }
+  const copy = {};
+  let deadline = performance.now() + 5;
+  for (const name of ['indices', 'colors']) {
+    const source = sparse[name];
+    const dest = copy[name] = new source.constructor(source.length);
+    for (let i = 0; i < source.length; i += 524288) {
+      dest.set(source.subarray(i, i + 524288), i);
+      if (performance.now() >= deadline) {
+        if (globalThis.scheduler?.yield) await scheduler.yield();
+        else await new Promise(resolve => setTimeout(resolve, 0));
+        if (!isCurrent()) return;
+        deadline = performance.now() + 5;
+      }
+    }
+  }
+  payload.grid = { ...payload.grid, sparse: { ...sparse, ...copy } };
+  worker.postMessage(payload, [copy.indices.buffer, copy.colors.buffer]);
+}
+
 export class VoxelExportSession {
   generation = 0;
 
@@ -33,8 +61,9 @@ export class VoxelExportSession {
       const fail = error => this.dispose(error.message || 'Export worker stopped. Check available memory and retry.');
       this.worker.onerror = fail;
       this.worker.onmessageerror = fail;
-      try { this.worker.postMessage(payload); }
-      catch (error) { fail(error); }
+      sendGrid(this.worker, payload, () => generation === this.generation).catch(error => {
+        if (generation === this.generation) fail(error);
+      });
     });
     // Only callers that explicitly need a byte array pay for a contiguous copy.
     return asBlob ? blob : new Uint8Array(await blob.arrayBuffer());

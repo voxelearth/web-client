@@ -107,7 +107,7 @@ export function meshVoxelChunks(store, { origin = [0, 0, 0], voxelSize = 1, pale
   const visible = new Uint32Array(size);
   const halo = rows ? null : new Uint32Array(edge ** 3);
   const mask = rows ? null : new Uint32Array(size * size);
-  const scratch = rows && store.readChunk ? new Uint32Array(size ** 3) : null;
+  const scratch = rows && (store.loadRows || store.readChunk) ? new Uint32Array(size ** 3) : null;
   const geometries = [];
   const packedChunks = [];
   let visibleFaceCount = 0;
@@ -118,17 +118,20 @@ export function meshVoxelChunks(store, { origin = [0, 0, 0], voxelSize = 1, pale
 
   const readChunk = store.readChunk ?? (chunk => chunk.data);
   let processed = 0;
+  let owned = 0;
   for (const chunk of store.chunks.values()) {
+    if (store.sliceBounds && (chunk.cz * size < store.sliceBounds.first || chunk.cz * size >= store.sliceBounds.end)) continue;
+    owned++;
     if (onChunk) onChunk(processed++, store.chunks.size);
     // A sparse export decoder can reuse its backing array for every read.
     // Preserve just this chunk while fetching neighbors.
-    const data = scratch ?? readChunk(chunk);
-    if (scratch) scratch.set(readChunk(chunk));
+    const data = store.loadRows ? store.loadRows(chunk, rows, scratch) : scratch ?? readChunk(chunk);
+    if (scratch && !store.loadRows) scratch.set(readChunk(chunk));
     const base = [chunk.cx * size, chunk.cy * size, chunk.cz * size];
     const dims = [Math.min(size, nx - base[0]), Math.min(size, ny - base[1]), Math.min(size, nz - base[2])];
     const low = [size, size, size], high = [0, 0, 0];
     if (rows) {
-      fillRows(rows, size, dims, chunk, store, data, readChunk);
+      if (!store.loadRows) fillRows(rows, size, dims, chunk, store, data, readChunk);
     } else {
       halo.fill(0);
       for (let z = 0; z < dims[2]; z++) {
@@ -281,5 +284,5 @@ export function meshVoxelChunks(store, { origin = [0, 0, 0], voxelSize = 1, pale
     geometryBytes += positions.byteLength + colors8.byteLength + indices.byteLength;
     geometries.push({ positions, colors8, indices, bounds });
   }
-  return { geometries, packedChunks, meshStats: { occupiedChunkCount: store.chunks.size, drawChunkCount: geometries.length + packedChunks.length, visibleFaceCount, quadCount, triangleCount: quadCount * 2, geometryBytes, atlasBytes, renderBytes: geometryBytes + atlasBytes, texturedQuadCount } };
+  return { geometries, packedChunks, meshStats: { occupiedChunkCount: owned, drawChunkCount: geometries.length + packedChunks.length, visibleFaceCount, quadCount, triangleCount: quadCount * 2, geometryBytes, atlasBytes, renderBytes: geometryBytes + atlasBytes, texturedQuadCount } };
 }

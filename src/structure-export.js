@@ -119,11 +119,45 @@ export function generateMcfunction(grid, origin) {
   return Array.from(commands(grid, { origin })).join('');
 }
 
+// Browser downloads write cached UTF-8 fragments straight into bounded
+// buffers. Avoid millions of temporary JS strings and a second UTF-8 pass.
+function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0, z: 0 }, onProgress }) {
+  const enc = new TextEncoder();
+  const names = palette.map(name => enc.encode(' minecraft:' + name));
+  const axis = (n, base, prefix) => Array.from({ length: Math.min(n, 4096, data.length) },
+    (_, i) => enc.encode(prefix + (base + i)));
+  const xs = axis(size.x, origin.x, 'setblock ~');
+  const ys = axis(size.y, origin.y, ' ~');
+  const zs = axis(size.z, origin.z, ' ~');
+  const plane = size.x * size.y;
+  const capacity = Math.min(1 << 20, Math.max(4096, data.length * 64));
+  let out = new Uint8Array(capacity), pos = 0, first = true;
+  for (let j = 0; j < data.length; j++) {
+    if (data[j] < 0) continue;
+    const i = indices ? indices[j] : j;
+    const x = i % size.x, y = Math.floor(i / size.x) % size.y, z = Math.floor(i / plane);
+    const a = xs[x] ?? enc.encode('setblock ~' + (origin.x + x));
+    const b = ys[y] ?? enc.encode(' ~' + (origin.y + y));
+    const c = zs[z] ?? enc.encode(' ~' + (origin.z + z));
+    const d = names[data[j]];
+    const bytes = a.length + b.length + c.length + d.length + 1;
+    if (pos + bytes > out.length) {
+      if (pos) yield out.subarray(0, pos);
+      out = new Uint8Array(Math.max(capacity, bytes));
+      pos = 0;
+      onProgress?.(j / data.length);
+    }
+    if (!first) out[pos++] = 10;
+    first = false;
+    out.set(a, pos); pos += a.length;
+    out.set(b, pos); pos += b.length;
+    out.set(c, pos); pos += c.length;
+    out.set(d, pos); pos += d.length;
+  }
+  if (pos) yield out.subarray(0, pos);
+}
+
 export function writeMcfunction(grid, options = {}) {
   volume(grid);
-  const enc = new TextEncoder();
-  function* encoded() {
-    for (const chunk of commands(grid, options)) yield enc.encode(chunk);
-  }
-  return collect(encoded(), options, false);
+  return collect(commandBytes(grid, options), options, false);
 }

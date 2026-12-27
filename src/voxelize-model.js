@@ -697,7 +697,74 @@ function enqueueSharedWebGpuWorkerJob({ payload, transfers, onStart, onProgress,
   });
 }
 
-function voxelizeModelWithWorker({ model, serializedModel = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
+// Only high-density, packed Single Scene jobs benefit from duplicating the
+// source across workers. Preserve the one-worker path for all Earth LOD jobs.
+async function voxelizeSlices(options, count) {
+  const start = nowMs();
+  const controllers = [];
+  const progress = new Float32Array(count);
+  let cancelled = false;
+  const release = group => group?.traverse(child => {
+    child.geometry?.dispose();
+    child.material?.dispose();
+  });
+  const cancel = () => {
+    cancelled = true;
+    for (const controller of controllers) controller.terminate();
+  };
+  options.onStart?.({ terminate: cancel });
+  const parts = [];
+  try {
+    await Promise.all(Array.from({ length: count }, async (_, index) => {
+      const result = await voxelizeModelWithWorker({
+        ...options, slice: { index, count },
+        onStart: controller => cancelled ? controller.terminate() : controllers.push(controller),
+        onProgress: (_, fraction) => {
+          progress[index] = fraction;
+          if (!cancelled) options.onProgress?.('Building voxel sections', progress.reduce((a,b) => a+b,0) / count);
+        },
+      });
+      if (cancelled) { release(result.voxelMesh); return; }
+      parts[index] = result;
+    }));
+    if (cancelled) throw new Error('Voxelization cancelled');
+    const result = parts.find(p => p.voxelCount);
+    if (!result) throw new Error('No voxels were generated');
+    const total = parts.reduce((n, part) => n + part.voxelCount, 0);
+    const Index = result._voxelGrid.sparse.indices.constructor;
+    const indices = new Index(total), colors = new Uint32Array(total);
+    const mesh = {};
+    let offset = 0, deadline = nowMs() + 6;
+    for (const part of parts) {
+      for (const [key, value] of Object.entries(part.stats.mesh ?? {})) mesh[key] = (mesh[key] ?? 0) + value;
+      if (!part.voxelCount) continue;
+      const sparse = part._voxelGrid.sparse;
+      for (let i = 0; i < part.voxelCount; i += 524288) {
+        indices.set(sparse.indices.subarray(i, i+524288), offset+i);
+        colors.set(sparse.colors.subarray(i, i+524288), offset+i);
+        if (nowMs() > deadline) {
+          await nextFrame();
+          if (cancelled) throw new Error('Voxelization cancelled');
+          deadline = nowMs() + 6;
+        }
+      }
+      offset += part.voxelCount;
+      part._voxelGrid.sparse = null;
+      if (part !== result) for (const child of [...part.voxelMesh.children]) result.voxelMesh.add(child);
+    }
+    result._voxelGrid.sparse = { indices, colors };
+    result.voxelCount = total;
+    result.stats = { ...result.stats, mesh, sectionCount: count, totalMs: nowMs() - start,
+      rasterMs: Math.max(...parts.map(p => p.stats.rasterMs)), meshMs: Math.max(...parts.map(p => p.stats.meshMs)) };
+    return result;
+  } catch (error) {
+    cancel();
+    for (const part of parts) release(part?.voxelMesh);
+    throw error;
+  }
+}
+
+function voxelizeModelWithWorker({ slice, model, serializedModel = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
   return new Promise((resolve, reject) => {
     const serializeStartedAt = nowMs();
     const payload = serializedModel ?? serializeModel(model, { preRotateYDeg });
@@ -713,7 +780,7 @@ function voxelizeModelWithWorker({ model, serializedModel = null, resolution = 2
     // Reuse workers for JS/WASM as well as WebGPU: repeated LOD builds keep
     // their module/JIT/WASM startup warm and share one cancellable queue.
     enqueueSharedWebGpuWorkerJob({
-        payload: { modelData: payload, resolution, needGrid, method, renderMode, progress: !!onProgress },
+        payload: { modelData: payload, resolution, needGrid, method, renderMode, slice, progress: !!onProgress },
         transfers,
         onStart, onProgress,
         serializeStartedAt,
@@ -798,5 +865,11 @@ export async function voxelizeModel({ model, renderer = null, resolution = 200, 
     }
   }
 
+  if (method === '2.5d-scan' && needGrid && renderMode === 'packed' && resolution >= 1500 && typeof navigator !== 'undefined') {
+    const cores = navigator.hardwareConcurrency || 2;
+    const memory = navigator.deviceMemory || 4;
+    const count = cores >= 8 && memory >= 8 ? 3 : cores >= 4 && memory >= 4 ? 2 : 1;
+    if (count > 1) return voxelizeSlices({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy }, count);
+  }
   return voxelizeModelWithWorker({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy });
 }

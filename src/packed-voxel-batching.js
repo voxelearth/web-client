@@ -4,6 +4,26 @@
 // A noisy, single-color scene can generate millions of small quads with
 // zero atlas bytes. Bound the descriptor upload too (3 MiB per draw).
 export function batchPackedVoxelChunks(chunks, maxAtlasTexels = 2048 * 2048, maxQuads = 262144) {
+  // Keep neighboring chunks in the same draw so a close camera can
+  // cull entire regions. Don't pay the sort cost for single-draw tiles.
+  if (chunks.length > 512) {
+    const step = chunks[0].voxelSize * 32;
+    const spread = n => {
+      n = (n | (n << 16)) & 0x030000ff;
+      n = (n | (n << 8)) & 0x0300f00f;
+      n = (n | (n << 4)) & 0x030c30c3;
+      return (n | (n << 2)) & 0x09249249;
+    };
+    const min = [Infinity, Infinity, Infinity];
+    for (const chunk of chunks) for (let d = 0; d < 3; d++) min[d] = Math.min(min[d], chunk.bounds.min[d]);
+    const ordered = chunks.map(chunk => {
+      let key = 0;
+      for (let d = 0; d < 3; d++) key |= spread(Math.round((chunk.bounds.min[d] - min[d]) / step) & 1023) << d;
+      return { chunk, key };
+    });
+    chunks = ordered.sort((a,b) => a.key - b.key).map(item => item.chunk);
+    maxQuads = Math.min(maxQuads, 65536);
+  }
   const output = [];
   const pending = [];
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];

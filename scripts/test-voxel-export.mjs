@@ -4,6 +4,7 @@ import nbt from 'prismarine-nbt';
 import { BlobReader, Uint8ArrayWriter, ZipReader } from '@zip.js/zip.js';
 import { readFile } from 'node:fs/promises';
 import { setExportBlockPalette, buildBlockGrid, writeStructureNBT, writeMcfunction, writeSpongeSchem, writeMCEditSchematic } from '../src/assignToBlocksForGLB.js';
+import { SparseGzip } from '../src/sparse-gzip.js';
 import { writeStructureGrid } from '../src/structure-export.js';
 import { buildVoxelExportSurface } from '../src/voxel-export-surface.js';
 import { SingleSceneFetcher } from '../src/SingleSceneFetcher.js';
@@ -54,6 +55,32 @@ const streamed = decode(await writeSpongeSchem(boundary)).BlockData;
 assert.equal(streamed.length, 2097153);
 assert.deepEqual(streamed.slice(1048575, 1048579).map(b => b & 255), [127, 130, 1, 1]);
 
+// Check each literal, every zero-match length, output buffer rollover and
+// zero spans crossing multiple slabs against the independent native decoder.
+const gzip = new SparseGzip();
+const expected = new Uint8Array(3 * 1024 * 1024);
+let cursor = 0;
+for (let i = 0; i < 70000; i++) {
+  if (i < 1024) { gzip.air(i); cursor += i; }
+  expected[cursor++] = i & 255;
+  gzip.byte(i & 255);
+}
+gzip.air(expected.length - cursor);
+const compressed = await gzip.finish().arrayBuffer();
+assert.deepEqual(new Uint8Array(gunzipSync(new Uint8Array(compressed))), expected);
+
+// Sparse and native dense encoders must produce identical NBT across the
+// slab boundary, including XZY reordering, signed byte IDs and VarInts.
+const parity = {
+  size: { x: 257, y: 17, z: 257 },
+  palette: Array.from({ length: 259 }, (_, i) => 'sample_' + i),
+  indices: Uint32Array.from({length: 21007}, (_, i) => (i * 3741) % (257 * 17 * 257)),
+  data: Int16Array.from({length: 21007}, (_, i) => i % 259)
+};
+const denseParity = { ...parity, indices: null, data: new Int16Array(257 * 17 * 257).fill(-1) };
+parity.indices.forEach((at, j) => { denseParity.data[at] = parity.data[j]; });
+assert.deepEqual(gunzipSync(await writeSpongeSchem(parity)), gunzipSync(await writeSpongeSchem(denseParity)));
+
 // Do not truncate positions to 32 bits or allocate a 5-billion-cell array.
 const huge = buildBlockGrid({ gridSize: { x: 50000, y: 1, z: 100000 },
   sparse: { indices: Float64Array.of(0, 4999999999), colors: Uint32Array.of(0, 0) } });
@@ -84,6 +111,11 @@ try {
   }));
   assert.deepEqual(states.Blocks, [2, 1]);
   assert.deepEqual(states.Data, [0, 1]);
+  const legacyPalette = ['grass_block', 'granite'];
+  const legacyParity = { ...parity, palette: legacyPalette, data: parity.data.map(v => v % 2) };
+  const legacyDense = { ...denseParity, palette: legacyPalette, data: denseParity.data.map(v => v % 2) };
+  assert.deepEqual(gunzipSync(await writeMCEditSchematic(legacyParity)),
+    gunzipSync(await writeMCEditSchematic(legacyDense)));
   const legacy = decode(await writeMCEditSchematic(compact));
   assert.deepEqual(legacy.Blocks, Array.from({length: 30}, (_, i) => i === 10 ? 1 : (i === 0 || i === 29 ? 3 : 0)));
   assert.deepEqual(legacy.Data, new Array(30).fill(0));
@@ -102,3 +134,13 @@ try {
   assert.deepEqual(urls, Array.from({ length: 8 }, (_, i) => `https://example.org/${i}.glb`));
 } finally { globalThis.fetch = realFetch; }
 console.log('Export: greedy surfaces, repeated UVs, occupied bounds, Minecraft round trips, large positions and tiled archives passed.');
+
+// Span several output buffers, including coordinates outside the UTF-8 cache.
+{
+  const { generateMcfunction } = await import('../src/structure-export.js');
+  const sample = { size: { x: 5200, y: 3, z: 4 }, data: new Int16Array(62400), palette: ['stone', 'dirt'] };
+  for (let i = 0; i < sample.data.length; i++) sample.data[i] = i % 5 ? i % 2 : -1;
+  const origin = { x: -100, y: -64, z: 99 };
+  const out = await writeMcfunction(sample, { asBlob: true, origin });
+  assert.equal(await out.text(), generateMcfunction(sample, origin));
+}

@@ -26,7 +26,7 @@ most terrain the extra storage is six bytes per occupied voxel, with no fixed
 Sponge and MCEdit schematics include air, so these formats take longer for
 wide, thin captures. Their writers bucket occupied positions by output slab,
 then stream at most 1,048,576 cells at a time through gzip. MCFunction emits
-8,192 commands per text batch. The completed file still needs browser storage.
+UTF-8 commands in batches of up to 1 MiB. The completed file still needs browser storage.
 Minecraft and import tools can impose smaller placement or command limits.
 
 If a schematic exceeds 32,767 blocks on any axis or its NBT byte array would
@@ -50,6 +50,20 @@ requests and three GLB loads; desktop uses six requests and eight GLB loads.
 The background map stops rendering while Single Scene is open. Closing the
 viewer cancels its animation frame, removes listeners, terminates its workers
 and disposes owned GPU resources; late loads are discarded.
+
+## High-density scenes
+
+At an effective resolution of 1,300 or higher, a 448-cell overview builds
+alongside the requested grid. Orbiting and distant views use the overview.
+Zoom in or select **Full detail** to inspect the full geometry. Export always
+reads the requested grid. At 1,500 or higher, the 2.5D scan can run in two or
+three workers depending on browser memory and CPU hints. Each worker owns
+whole chunks and samples one adjacent layer to avoid internal faces.
+
+Set VOXEL_DENSITY to 512 or 1024 for the live and open-terrain tests. Set
+VOXEL_BASE_URL to test an existing deployment. The open-terrain test routes
+tile requests to the USGS fixture in the browser. Allow space for downloads
+and temporary browser files. VOXEL_DOWNLOAD_DIR selects the download folder.
 
 ## Mobile behavior
 

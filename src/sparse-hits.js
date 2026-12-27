@@ -1,37 +1,69 @@
-// Split the linear address into a safe-integer page and a small local key.
-// A page grows independently, so a large terrain never rehashes all its
-// samples at once or reaches the Map entry limit at 2^24 occupied voxels.
+// Pages keep 32-bit local keys even when the linear address exceeds 2^32.
+// Hash slots point into append-only slabs. Growing a page only rebuilds
+// the lookup, never copies distances or changes triangle sampling order.
 const PAGE = 1 << 20;
+const SHIFT = 8;
+const SLAB = 1 << SHIFT;
+const MASK = SLAB - 1;
+
+function hash(key) {
+  const h = Math.imul(key ^ (key >>> 12), 0x9e3779b1);
+  return h ^ (h >>> 16);
+}
+
 class HitPage {
-  constructor() {
-    this.used = 0;
-    this.allocate(64);
-  }
-
-  allocate(capacity) {
-    this.mask = capacity - 1;
-    this.keys = new Uint32Array(capacity);
-    this.triangles = new Uint32Array(capacity);
-    this.distances = new Float64Array(capacity);
-  }
-
-  slot(key) {
-    let hash = Math.imul(key ^ (key >>> 12), 0x9e3779b1);
-    let i = (hash ^ (hash >>> 16)) & this.mask;
-    while (this.keys[i] && this.keys[i] !== key) i = (i + 1) & this.mask;
-    return i;
-  }
+  used = 0;
+  slots = new Uint16Array(64);
+  slabs = [];
 
   grow() {
-    const { keys, triangles, distances } = this;
-    this.allocate(keys.length * 2);
-    for (let j = 0; j < keys.length; j++) {
-      if (!keys[j]) continue;
-      const i = this.slot(keys[j]);
-      this.keys[i] = keys[j];
-      this.triangles[i] = triangles[j];
-      this.distances[i] = distances[j];
+    const capacity = this.slots.length * 2;
+    // A 64k table grows before record 65535, preserving zero as empty.
+    const slots = capacity > 65536 ? new Uint32Array(capacity) : new Uint16Array(capacity);
+    const mask = capacity - 1;
+    let n = 0;
+    for (const { keys } of this.slabs) {
+      const count = Math.min(SLAB, this.used - n);
+      for (let i = 0; i < count; i++) {
+        let slot = hash(keys[i]) & mask;
+        while (slots[slot]) slot = (slot + 1) & mask;
+        slots[slot] = ++n;
+      }
     }
+    this.slots = slots;
+  }
+
+  insert(key, triangle, distance) {
+    const { slots, slabs } = this;
+    const mask = slots.length - 1;
+    let i = hash(key) & mask;
+    while (slots[i]) {
+      const n = slots[i] - 1, slab = slabs[n >>> SHIFT], j = n & MASK;
+      if (slab.keys[j] === key) {
+        if (!(distance < slab.distances[j])) return false;
+        slab.triangles[j] = triangle;
+        slab.distances[j] = distance;
+        return true;
+      }
+      i = (i + 1) & mask;
+    }
+
+    const n = this.used++, j = n & MASK;
+    if (!j) {
+      const buffer = new ArrayBuffer(SLAB * 16);
+      slabs.push({
+        keys: new Uint32Array(buffer, 0, SLAB),
+        triangles: new Uint32Array(buffer, SLAB * 4, SLAB),
+        distances: new Float64Array(buffer, SLAB * 8, SLAB),
+      });
+    }
+    const slab = slabs[n >>> SHIFT];
+    slab.keys[j] = key;
+    slab.triangles[j] = triangle;
+    slab.distances[j] = distance;
+    slots[i] = n + 1;
+    if (this.used * 3 >= slots.length * 2) this.grow();
+    return true;
   }
 }
 
@@ -44,26 +76,27 @@ export class SparseHits {
     const id = Math.floor(index / PAGE);
     let page = this.pages.get(id);
     if (!page) this.pages.set(id, page = new HitPage());
-    const key = (index & (PAGE - 1)) + 1;
-    const i = page.slot(key);
-    const fresh = !page.keys[i];
-    if (!fresh && !(distance < page.distances[i])) return false;
-    page.keys[i] = key;
-    page.triangles[i] = triangle;
-    page.distances[i] = distance;
-    if (fresh) {
-      this.size++;
-      if (++page.used * 3 >= page.keys.length * 2) page.grow();
-    }
-    return true;
+    const previous = page.used;
+    const updated = page.insert(index & (PAGE - 1), triangle, distance);
+    this.size += page.used - previous;
+    return updated;
   }
 
-  forEach(visit) {
-    for (const [id, { keys, triangles, distances }] of this.pages) {
-      const base = id * PAGE - 1;
-      for (let i = 0; i < keys.length; i++) {
-        if (keys[i]) visit(base + keys[i], triangles[i], distances[i]);
+  forEach(visit, release = false) {
+    for (const [id, page] of this.pages) {
+      const base = id * PAGE;
+      let remaining = page.used;
+      for (const { keys, triangles, distances } of page.slabs) {
+        const count = Math.min(SLAB, remaining);
+        for (let j = 0; j < count; j++) visit(base + keys[j], triangles[j], distances[j]);
+        remaining -= count;
       }
+      // Drop sampled pages while constructing the preview instead of
+      // retaining both the entire raster and the palette until meshing.
+      if (release) this.pages.delete(id);
     }
+    if (release) this.size = 0;
   }
+
+  drain(visit) { this.forEach(visit, true); }
 }

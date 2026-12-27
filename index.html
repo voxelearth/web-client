@@ -465,10 +465,17 @@
         </div>
         <input id="single-scene-res-fine" type="range" min="8" max="1024" value="64" class="slider">
         <div class="scene-presets">
-          <button class="single-scene-res-pill" data-res="32">Low</button>
-          <button class="single-scene-res-pill" data-res="64">Med</button>
-          <button class="single-scene-res-pill" data-res="128">High</button>
-          <button class="single-scene-res-pill" data-res="256">Ultra</button>
+          <button class="single-scene-res-pill" data-res="32">32</button>
+          <button class="single-scene-res-pill" data-res="64">64</button>
+          <button class="single-scene-res-pill" data-res="128">128</button>
+          <button class="single-scene-res-pill" data-res="256">256</button>
+          <button class="single-scene-res-pill" data-res="512">512</button>
+          <button class="single-scene-res-pill" data-res="1024">1024</button>
+        </div>
+        <div id="scene-detail-row" hidden>
+          <label><input type="checkbox" id="scene-full-detail"> Always show full detail</label>
+          <span id="scene-detail-status"></span>
+          <small>Auto adjusts the view as you zoom. Exports use the selected density.</small>
         </div>
         <div class="scene-field">
           <label for="single-scene-rot">Rotation</label>

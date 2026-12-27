@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 // npm run build && node scripts/test-open-terrain.mjs
 // Public domain USGS 3DEP elevations, Twin Peaks, San Francisco. No external
 // imagery or Google content is loaded. The local test server converts the DEM
@@ -9,6 +10,8 @@ import { chromium } from 'playwright';
 import { Box3, BufferGeometry, Float32BufferAttribute, Mesh, MeshBasicMaterial, Vector3 } from 'three';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 
+const density = Number(process.env.VOXEL_DENSITY || 256);
+const target = process.env.VOXEL_BASE_URL;
 const lat = 37.755, lon = -122.447, width = 321;
 const source = 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=-122.457,37.747,-122.437,37.763&bboxSR=4326&imageSR=4326&format=tiff&pixelType=F32&compression=NONE&size=321,321&adjustAspectRatio=false&f=image';
 const response = await fetch(source, { signal: AbortSignal.timeout(60000) });
@@ -64,10 +67,10 @@ for (let j = 0; j < 320; j += 40) for (let i = 0; i < 320; i += 40) {
     return Buffer.from(await new GLTFExporter().parseAsync(mesh, { binary:true }));
   });
 }
-const service = await preview({ preview: { host:'127.0.0.1', port:0, open:false } });
+const service = target ? null : await preview({ preview: { host:'127.0.0.1', port:0, open:false } });
 let browser;
 try {
-  browser = await chromium.launch({ args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu'] });
+  browser = await chromium.launch({ downloadsPath: process.env.VOXEL_DOWNLOAD_DIR ? resolve(process.env.VOXEL_DOWNLOAD_DIR) : undefined, args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu'] });
   const page = await browser.newPage({ serviceWorkers:'block', viewport:{width:960,height:640} });
   page.setDefaultTimeout(90000);
   const errors = [];
@@ -83,10 +86,10 @@ try {
     }
     const tile = tiles.get(url.pathname.split('/').pop());
     if (tile) return route.fulfill({headers,contentType:'model/gltf-binary',body:await tile()});
-    if (url.hostname !== '127.0.0.1') return route.abort();
+    if (url.origin !== new URL(target || service.resolvedUrls.local[0]).origin) return route.abort();
     return route.continue();
   });
-  await page.goto(service.resolvedUrls.local[0]);
+  await page.goto(target || service.resolvedUrls.local[0]);
   await page.addStyleTag({content:'#policy-banner {visibility:hidden !important;}'});
   await page.waitForFunction(() => window.tiles && window.getVoxelLodStats);
   await page.click('#model-picker-btn');
@@ -95,13 +98,15 @@ try {
   await page.fill('#single-scene-coords', lat + ',' + lon);
   await page.fill('#single-scene-radius-value','520');
   await page.fill('#single-scene-sse-value','20');
-  await page.click('.single-scene-res-pill[data-res="256"]');
-  for (const [id, value] of [['radius','520'],['sse','20'],['res-fine','256']]) {
+  await page.fill('#single-scene-res-input', String(density));
+  await page.locator('#single-scene-res-input').press('Enter');
+  for (const [id, value] of [['radius','520'],['sse','20'],['res-fine',String(density)]]) {
     assert.equal(await page.inputValue('#single-scene-' + id), value);
   }
+  const started = performance.now();
   await page.click('#single-scene-fetch');
   await page.waitForFunction(() => !document.querySelector('#single-scene-fetch').disabled);
-  console.log(await page.locator('#single-scene-log').innerText());
+  console.log('Capture', performance.now()-started, await page.locator('#single-scene-log').innerText());
   const scene = await page.evaluate(() => {
     const v = window.singleSceneViewer;
     v.renderer.render(v.scene, v.camera);
@@ -109,17 +114,32 @@ try {
     const pixels = new Uint8Array(gl.drawingBufferWidth * gl.drawingBufferHeight * 4);
     gl.readPixels(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     const drawn = pixels.some((value,i) => i%4 !== 3 && value !== pixels[i%4]);
-    return { drawn, tiles:v.gltfArray.length, voxels:v.voxelizer.voxelCount, grid:v.voxelizer._voxelGrid.gridSize,
+    return { drawn, overview: v.voxelMeshes[0].userData.overviewActive ?? false,
+      triangles: v.renderer.info.render.triangles, tiles:v.gltfArray.length, voxels:v.voxelizer.voxelCount, grid:v.voxelizer._voxelGrid.gridSize,
       density:v.voxelMeshes[0].userData.resolution, ms:v.voxelizer.stats.totalMs };
   });
   console.log('USGS 3DEP', scene);
   assert.ok(scene.drawn);
   assert.ok(scene.tiles > 0 && scene.tiles < tiles.size);
-  assert.equal(scene.density,256);
+  assert.equal(scene.density,density);
   assert.ok(scene.voxels > 0);
+  // A density change can alter the draw budget, never the export grid.
+  if (scene.overview) await page.evaluate(() => {
+    const v = window.singleSceneViewer, root = v.voxelMeshes[0];
+    const full = document.querySelector('#scene-full-detail');
+    const grid = v.voxelizer._voxelGrid;
+    full.checked = true;
+    v.updateDetail();
+    if (!root.children.some(c => c.visible && !c.userData.overview) ||
+        root.children.some(c => c.visible && c.userData.overview)) throw new Error('Full detail selection failed');
+    full.checked = false;
+    v.updateDetail();
+    if (!root.userData.overviewActive || grid !== v.voxelizer._voxelGrid) throw new Error('Overview changed the grid');
+  });
   await page.check('#single-scene-confirm-no-photoreal');
   await page.check('#single-scene-confirm-rights');
   for (const type of ['nbt','schem','schematic','mcfunction','colored','textured','original']) {
+    if (process.env.VOXEL_FORMATS && !process.env.VOXEL_FORMATS.split(',').includes(type)) continue;
     const glb = ['colored','textured','original'].includes(type);
     if (!glb) await page.selectOption('#single-scene-export-format',type);
     if (type === 'textured') {
@@ -136,21 +156,23 @@ try {
     await page.click(glb ? '#export-glb-btn' : '#single-scene-export-btn');
     const download = await pending;
     assert.equal(await download.failure(),null);
-    assert.ok(download.suggestedFilename().endsWith('.' + (glb ? 'glb' : type)));
+    const archive = download.suggestedFilename().endsWith('.zip');
+    assert.ok(archive || download.suggestedFilename().endsWith('.' + (glb ? 'glb' : type)));
     const file = await download.path(), size = (await stat(file)).size;
     const handle = await open(file,'r');
     const header = Buffer.alloc(12);
     try { await handle.read(header,0,12,0); } finally { await handle.close(); }
-    if (glb) {
+    if (archive) assert.equal(header.readUInt32LE(0),0x04034b50);
+    else if (glb) {
       assert.equal(header.toString('ascii',0,4),'glTF');
       assert.equal(header.readUInt32LE(8),size);
     } else if (type === 'mcfunction') assert.equal(header.toString('ascii',0,8),'setblock');
     else assert.equal(header.readUInt16BE(0),0x1f8b);
-    console.log(type, size, 'bytes', Math.round(performance.now()-dt), 'ms');
+    console.log(type, download.suggestedFilename(), size, 'bytes', Math.round(performance.now()-dt), 'ms');
     await download.delete();
   }
   assert.deepEqual(errors,[]);
 } finally {
   await browser?.close();
-  service.httpServer.close();
+  service?.httpServer.close();
 }

@@ -1,4 +1,5 @@
 import { SparseHits } from './sparse-hits.js';
+import { SparsePaletteStore } from './sparse-palette-store.js';
 import { createVoxelTextureSampler } from './voxel-texture-sampler.js';
 import { batchPackedVoxelChunks } from './packed-voxel-batching.js';
 /* voxelizer.worker.js (REPLACEMENT) */
@@ -2072,9 +2073,18 @@ export class WorkerVoxelizer {
         const total = NX * NY * NZ;
 
         const voxelHits = createHitStore(total, this.hitStoreMode);
+        // All slices use the global frame. Keep a one-cell neighbor slab for
+        // hidden faces, but give each chunk to exactly one worker.
+        const chunks = Math.ceil(NZ / 32);
+        const first = this.slice ? Math.floor(chunks * this.slice.index / this.slice.count) * 32 : 0;
+        const end = this.slice ? Math.floor(chunks * (this.slice.index + 1) / this.slice.count) * 32 : NZ;
+        const lo = Math.max(0, first - 1) * NX * NY;
+        const hi = Math.min(NZ, end + 1) * NX * NY;
+        this.sliceBounds = { first, end };
 
-        // Helpers
-        const index1D = (x,y,z) => x + NX * (y + NY * z);
+        // Strides are exact even when the flattened index exceeds 32 bits.
+        const axisStride = [1, NX, NX * NY];
+        const axisSize = [NX, NY, NZ];
 
         // Precompute vertex positions in **voxel space** once
         // pVox[k*3 + 0|1|2] = (pos - bbox.min) / voxelSize
@@ -2103,6 +2113,7 @@ export class WorkerVoxelizer {
             const x1 = pVox[i1*3+0], y1 = pVox[i1*3+1], z1 = pVox[i1*3+2];
             const x2 = pVox[i2*3+0], y2 = pVox[i2*3+1], z2 = pVox[i2*3+2];
 
+            if (this.slice && (Math.min(z0,z1,z2) > end + 2 || Math.max(z0,z1,z2) < first - 2)) continue;
             // Triangle normal in voxel space (for major-axis and distance scale)
             const e10x = x1 - x0, e10y = y1 - y0, e10z = z1 - z0;
             const e20x = x2 - x0, e20y = y2 - y0, e20z = z2 - z0;
@@ -2131,9 +2142,7 @@ export class WorkerVoxelizer {
             // Plane interpolation in terms of (u,v): W = λ0*W0 + λ1*W1 + λ2*W2
             // Precompute row/col increments for λ0, λ1 (λ2 = 1 - λ0 - λ1)
             const dL0du = (V1 - V2) * invDen;
-            const dL0dv = (U2 - U1) * invDen;
             const dL1du = (V2 - V0) * invDen;
-            const dL1dv = (U0 - U2) * invDen;
 
             // Conservative 2D integer bbox on (u,v); clamp to grid extents
             const uMin = Math.max(0, Math.floor(Math.min(U0, U1, U2)));
@@ -2148,6 +2157,9 @@ export class WorkerVoxelizer {
 
             // Pixel-center offset (u+0.5, v+0.5)
             const eps = 1e-6; // inside tolerance
+            const dWdu = dL0du*W0 + dL1du*W1 - (dL0du + dL1du)*W2;
+            const strideU = axisStride[uAxis], strideV = axisStride[vAxis];
+            const strideW = axisStride[wAxis], depth = axisSize[wAxis];
 
             for (let v = vMin; v <= vMax; v++) {
                 // λ0, λ1 at (uMin+0.5, v+0.5)
@@ -2158,7 +2170,7 @@ export class WorkerVoxelizer {
 
                 // Precompute W at start of row and dW/du
                 let W = L0*W0 + L1*W1 + L2*W2;
-                const dWdu = dL0du*W0 + dL1du*W1 - (dL0du + dL1du)*W2;
+                const base = v * strideV;
 
                 // Row scan
                 for (let u = uMin; u <= uMax; u++) {
@@ -2166,45 +2178,21 @@ export class WorkerVoxelizer {
                     if (L0 >= -eps && L1 >= -eps && L2 >= -eps) {
                         // Candidate voxel along W (nearest slice)
                         const wIdx = Math.floor(W);
-                        // Update up to two nearest slices for conservativeness
-                        // primary
-                        if (wIdx >= 0 && wIdx < (wAxis===0?NX:(wAxis===1?NY:NZ))) {
-                            const delta = W - (wIdx + 0.5);
-                            const d2 = delta*delta * distScale;
-
-                            let x = 0, y = 0, z = 0;
-                            // Clear branch-based mapping for axis assignment
-                            if (wAxis === 2) { // Z-major: (u,v)=(X,Y), W=Z
-                                x = u;
-                                y = v;
-                                z = wIdx;
-                            } else if (wAxis === 1) { // Y-major: (u,v)=(Z,X), W=Y
-                                z = u;
-                                x = v;
-                                y = wIdx;
-                            } else { // X-major: (u,v)=(Y,Z), W=X
-                                y = u;
-                                z = v;
-                                x = wIdx;
-                            }
-
-                            const lin = index1D(x|0, y|0, z|0);
-                            voxelHits.setIfCloser(lin, t, d2);
+                        const flat = base + u * strideU;
+                        const delta = W - (wIdx + 0.5);
+                        if (wIdx >= 0 && wIdx < depth) {
+                            const index = flat + wIdx * strideW;
+                            if (index >= lo && index < hi) voxelHits.setIfCloser(index, t, delta * delta * distScale);
                         }
 
-                        // secondary neighbor if plane crosses near boundary (captures thin surfaces)
-                        const frac = W - Math.floor(W);
+                        // Include the adjacent slice near a cell boundary.
+                        const frac = W - wIdx;
                         if (frac < 0.15 || frac > 0.85) {
-                            const w2 = (W - (wIdx + 0.5)) < 0 ? (wIdx - 1) : (wIdx + 1);
-                            if (w2 >= 0 && w2 < (wAxis===0?NX:(wAxis===1?NY:NZ))) {
-                                let x2=0,y2=0,z2=0;
-                                if (wAxis === 2) { x2 = u; y2 = v; z2 = w2; }
-                                else if (wAxis === 1) { z2 = u; x2 = v; y2 = w2; }
-                                else { y2 = u; z2 = v; x2 = w2; }
-                                const lin2 = index1D(x2|0, y2|0, z2|0);
-                                const d2b = (W - (w2 + 0.5)); // signed
-                                const d2n = d2b*d2b * distScale;
-                                voxelHits.setIfCloser(lin2, t, d2n);
+                            const w2 = delta < 0 ? wIdx - 1 : wIdx + 1;
+                            if (w2 >= 0 && w2 < depth) {
+                                const diff = W - (w2 + 0.5);
+                                const index = flat + w2 * strideW;
+                                if (index >= lo && index < hi) voxelHits.setIfCloser(index, t, diff * diff * distScale);
                             }
                         }
                     }
@@ -2216,15 +2204,6 @@ export class WorkerVoxelizer {
                     W  += dWdu;
                 } // u
 
-                // advance to next row (v+1)
-                // (recompute L0, L1 for numerical stability)
-                const uu1 = (uMin + 0.5), vv1 = ((v + 1) + 0.5);
-                L0 = ((V1 - V2)*(uu1 - U2) + (U2 - U1)*(vv1 - V2)) * invDen;
-                L1 = ((V2 - V0)*(uu1 - U2) + (U0 - U2)*(vv1 - V2)) * invDen;
-                // L2 implied; W recomputed below for clarity & numeric stability
-                const L2row = 1.0 - L0 - L1;
-                W = L0*W0 + L1*W1 + L2row*W2;
-                // dWdu unchanged per triangle
             } // v
         } // tri loop
 
@@ -2324,7 +2303,9 @@ export class WorkerVoxelizer {
       // 1) Build sparse chunked stores for palette ids and voxel colors
       const CHUNK = directInstances ? DIRECT_INSTANCE_CHUNK_SIZE : DEFAULT_CHUNK_SIZE;
       const exactColors = this.renderMode === 'surface' || this.renderMode === 'packed';
-      const paletteStore = new PaletteChunkStore(NX, NY, NZ, CHUNK, exactColors ? Uint32Array : Uint16Array);
+      const paletteStore = exactColors && NX * NY * NZ > DENSE_HIT_STORE_MAX_VOXELS
+        ? new SparsePaletteStore(NX, NY, NZ)
+        : new PaletteChunkStore(NX, NY, NZ, CHUNK, exactColors ? Uint32Array : Uint16Array);
       const packColor = (r, g, b) => (0xff000000 | (Math.round(r * 255)) | (Math.round(g * 255) << 8) | (Math.round(b * 255) << 16)) >>> 0;
       const colorStore = new ColorChunkStore(NX, NY, NZ, CHUNK);
       const linToSRGB = (x) => (x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1/2.4) - 0.055);
@@ -2393,12 +2374,22 @@ export class WorkerVoxelizer {
       const Index = NX * NY * NZ > 0xffffffff ? Float64Array : Uint32Array;
       const indices = packedGrid ? new Index(voxelHits.size) : null;
       const colors = packedGrid ? new Uint32Array(voxelHits.size) : null;
+      // Small projected triangles use a fixed barycentric sample below.
+      // All hits of such a triangle share the same color, even at large
+      // densities. Cache those samples only, leaving ordinary UVs untouched.
+      const fixedSamples = packedGrid && albedoSamplers.some(Boolean)
+        ? new Uint32Array(this.triMats.length) : null;
       let at = 0;
+      const slice = this.slice && this.sliceBounds;
       const processVoxelHit = (lin, triId) => {
         if (packedGrid && !(at & 16383)) this.progress?.('Sampling voxel colors', .4 + .32 * at / voxelHits.size);
         const gx = lin % NX;
-        const gy = ((lin / NX) | 0) % NY;
-        const gz = (lin / (NX*NY)) | 0;
+        const gy = Math.floor(lin / NX) % NY;
+        const gz = Math.floor(lin / (NX*NY));
+        if (slice && (gz < slice.first || gz >= slice.end)) {
+          paletteStore.set(gx, gy, gz, 0xffffffff);
+          return;
+        }
         if (triId == null || triId < 0) return;
         const triMatIdx = this.triMats[triId] ?? 0;
         const flatInfo = flatMaterialCache[triMatIdx];
@@ -2406,6 +2397,14 @@ export class WorkerVoxelizer {
           if (packedGrid) { indices[at] = lin; colors[at++] = flatInfo.paletteId; }
           if (keepAverages) colorStore.accumulate(gx, gy, gz, flatInfo.rr, flatInfo.gg, flatInfo.bb, 1);
           paletteStore.set(gx, gy, gz, flatInfo.paletteId);
+          return;
+        }
+
+        const fixed = fixedSamples?.[triId];
+        if (fixed) {
+          indices[at] = lin;
+          colors[at++] = fixed;
+          paletteStore.set(gx, gy, gz, (fixed | 0xff000000) >>> 0);
           return;
         }
 
@@ -2496,7 +2495,9 @@ export class WorkerVoxelizer {
           const rgba = packColor(r, g, b);
           if (packedGrid) {
             indices[at] = lin;
-            colors[at++] = (rgba & 0xffffff) | (Math.round(coverage * 255) << 24);
+            const packed = (rgba & 0xffffff) | (Math.round(coverage * 255) << 24);
+            colors[at++] = packed;
+            if (fixedSamples && Math.abs(denom) <= 1e-9) fixedSamples[triId] = packed;
           }
           paletteStore.set(gx, gy, gz, rgba);
           return;
@@ -2524,7 +2525,7 @@ export class WorkerVoxelizer {
           processVoxelHit(lin, triId);
         }
       } else {
-        voxelHits.forEach(processVoxelHit);
+        voxelHits.drain(processVoxelHit);
       }
 
       if (directInstances) {
@@ -2535,6 +2536,10 @@ export class WorkerVoxelizer {
         };
       }
 
+      if (slice) {
+        this.filledVoxelCount = at;
+        paletteStore.sliceBounds = slice;
+      }
       if (packedGrid) this._packedGrid = { indices: indices.subarray(0, at), colors: colors.subarray(0, at) };
       else this._colorStore = colorStore;
       this._rasterResult.voxelHits = { mode: voxelHits.mode };
@@ -2829,6 +2834,7 @@ if (typeof self !== 'undefined') {
             } = event.data;
 
             const voxelizer = new WorkerVoxelizer();
+            voxelizer.slice = event.data.slice;
             if (event.data.progress) {
                 let last = -Infinity, stage;
                 voxelizer.progress = (message, fraction) => {

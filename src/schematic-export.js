@@ -1,3 +1,4 @@
+import { SparseGzip } from './sparse-gzip.js';
 import { writeUncompressed } from './nbt.js';
 import { collect, volume } from './structure-export.js';
 
@@ -5,7 +6,7 @@ import { collect, volume } from './structure-export.js';
 // Bucket occupied entries once by output slab so even a huge sparse bounding
 // box needs only one extra 32-bit pointer per occupied entry plus a slab.
 const SLAB = 1 << 20;
-function makeSlabs({ size: { x: w, y: h, z: l }, data, indices }) {
+function makeSlabs({ size: { x: w, y: h, z: l }, data, indices }, sparse) {
   const total = w * h * l;
   const outputIndex = i => i % w + w * (Math.floor(i / (w * h)) + l * (Math.floor(i / w) % h));
   let next, heads;
@@ -19,21 +20,26 @@ function makeSlabs({ size: { x: w, y: h, z: l }, data, indices }) {
     }
   }
 
-  const air = new Uint8Array(Math.min(total, SLAB));
+  const air = sparse ? null : new Uint8Array(Math.min(total, SLAB));
   return function* slabs(ids, varints, progress) {
     const allAir = !ids.some(id => id !== 0);
     const wide = varints && ids.some(id => id >= 128);
+    // Reuse the sparse scratch buffers. Only the bitset needs clearing
+    // between slabs, since unset values never reach the encoder.
+    const occupied = sparse ? new Uint32Array(Math.ceil(Math.min(total, SLAB) / 32)) : null;
+    const scratch = sparse ? new ids.constructor(Math.min(total, SLAB)) : null;
     for (let start = 0; start < total; start += SLAB) {
       const length = Math.min(SLAB, total - start);
       // Empty slabs and all-zero legacy metadata need no per-block work.
       if (allAir || (indices && heads[start / SLAB] < 0)) {
-        yield air.subarray(0, length);
+        yield sparse ? length : air.subarray(0, length);
         progress((start + length) / total);
         continue;
       }
-      const values = wide ? new Uint32Array(length) : new Uint8Array(length);
+      const values = scratch ?? (wide ? new Uint32Array(length) : new Uint8Array(length));
       // For sparse palettes, mark only cells that will need a VarInt.
-      const mask = wide && indices ? new Uint32Array(Math.ceil(length / 32)) : null;
+      const mask = occupied ?? (wide && indices ? new Uint32Array(Math.ceil(length / 32)) : null);
+      occupied?.fill(0);
       let extra = 0;
       if (indices) {
         for (let j = heads[start / SLAB]; j >= 0; j = next[j]) {
@@ -42,7 +48,7 @@ function makeSlabs({ size: { x: w, y: h, z: l }, data, indices }) {
           values[at] = id;
           if (mask && id) {
             mask[at >>> 5] |= 1 << (at & 31);
-            extra += Math.floor((31 - Math.clz32(id)) / 7);
+            if (!sparse) extra += Math.floor((31 - Math.clz32(id)) / 7);
           }
         }
       } else {
@@ -58,7 +64,9 @@ function makeSlabs({ size: { x: w, y: h, z: l }, data, indices }) {
           pos += n;
         }
       }
-      if (wide) {
+      if (sparse) {
+        yield { values, mask, wide, length };
+      } else if (wide) {
         const bytes = new Uint8Array(mask ? length + extra : length * 5);
         let offset = 0;
         let previous = 0;
@@ -94,14 +102,14 @@ function arrayHeader(name, length) {
   return bytes;
 }
 
-function* schematicChunks(grid, { dataVersion = 3955, onProgress }, legacy, ids, byteCount, palette) {
+function* schematicChunks(grid, { dataVersion = 3955, onProgress }, legacy, ids, byteCount, palette, sparse) {
   const { x, y, z } = grid.size;
   const dimensions = {
     Width: { type: 'short', value: x },
     Height: { type: 'short', value: y },
     Length: { type: 'short', value: z },
   };
-  const slabs = makeSlabs(grid);
+  const slabs = makeSlabs(grid, sparse);
   if (legacy) {
     yield header({ ...dimensions, Materials: { type: 'string', value: 'Alpha' } });
     yield arrayHeader('Blocks', x*y*z);
@@ -125,17 +133,53 @@ function* schematicChunks(grid, { dataVersion = 3955, onProgress }, legacy, ids,
   yield Uint8Array.of(0);
 }
 
+// Dense captures still benefit from native LZ matching. For large thin
+// terrain, avoid sending gigabytes of mostly air through CompressionStream.
+async function encode(grid, options, legacy, ids, byteCount, palette) {
+  const cells = grid.size.x * grid.size.y * grid.size.z;
+  const sparse = grid.indices && cells >= SLAB && grid.indices.length * 16 < cells;
+  const chunks = schematicChunks(grid, options, legacy, ids, byteCount, palette, sparse);
+  if (!sparse) return collect(chunks, options);
+  const gzip = new SparseGzip();
+  for (const chunk of chunks) {
+    if (typeof chunk === 'number') gzip.air(chunk);
+    else if (chunk instanceof Uint8Array) {
+      for (const b of chunk) gzip.byte(b);
+    } else {
+      const { values, mask, wide, length } = chunk;
+      let cursor = 0;
+      for (let word = 0; word < Math.ceil(length / 32); word++) {
+        let bits = mask[word];
+        while (bits) {
+          const i = word * 32 + 31 - Math.clz32(bits & -bits);
+          bits &= bits - 1;
+          gzip.air(i - cursor);
+          cursor = i + 1;
+          let id = values[i];
+          if (wide) while (id >= 128) { gzip.byte((id & 127) | 128); id >>>= 7; }
+          gzip.byte(id);
+        }
+      }
+      gzip.air(length - cursor);
+    }
+  }
+  const file = gzip.finish();
+  options.onProgress?.(1);
+  return options.asBlob ? file : new Uint8Array(await file.arrayBuffer());
+}
+
 // Only split when a format field would overflow. Keep relative origins in
 // filenames; empty regions need no files. Trim tiles to their occupied bounds.
 function* splitGrid({ size, indices, data, palette }) {
   const tiles = new Map();
   const next = new Int32Array(data.length);
   const stride = size.x * size.y;
+  const across = Math.ceil(size.x / 512), up = Math.ceil(size.y / 512);
   for (let j = 0; j < data.length; j++) {
     if (data[j] < 0) continue;
     const i = indices ? indices[j] : j;
     const x = i % size.x, y = Math.floor(i / size.x) % size.y, z = Math.floor(i / stride);
-    const key = `${x >> 9},${y >> 9},${z >> 9}`;
+    const key = (x >> 9) + across * ((y >> 9) + up * (z >> 9));
     let t = tiles.get(key);
     if (!t) {
       t = { x, y, z, maxX: x, maxY: y, maxZ: z, first: -1, count: 0 };
@@ -196,7 +240,7 @@ export async function writeSpongeSchem(grid, options = {}) {
     for (let j = 0; j < data.length; j++) if (data[j] >= 0) bytes += extra[data[j]];
   }
   if (overflow(grid.size, bytes)) return archive(grid, options, 'schem', writeSpongeSchem);
-  return collect(schematicChunks(grid, options, null, ids, bytes, palette), options);
+  return encode(grid, options, null, ids, bytes, palette);
 }
 
 export async function writeMCEditSchematic(grid, options = {}) {
@@ -205,7 +249,7 @@ export async function writeMCEditSchematic(grid, options = {}) {
   const entries = grid.palette.map(name => legacyIdMetaForName(name, map));
   const ids = Uint8Array.from(entries, pair => pair[0]);
   const meta = Uint8Array.from(entries, pair => pair[1]);
-  return collect(schematicChunks(grid, options, meta, ids), options);
+  return encode(grid, options, meta, ids);
 }
 
 // Pre-flattening versions have no IDs for many newer blocks. Preserve

@@ -488,13 +488,11 @@ class HUD {
     bindSliderToNumericInput(radiusSlider, radiusValue, { valueClamp: clampRadiusValue });
     bindSliderToNumericInput(rotSlider, rotValue, { min: 0, max: 360 });
 
-    const presetResValues = [32, 64, 128, 256];
     const clampResolution = (val) => {
       const num = parseInt(val, 10);
       if (!Number.isFinite(num)) return 64;
       return Math.max(8, Math.min(1024, num));
     };
-    const nearestPreset = (val) => presetResValues.reduce((prev, curr) => Math.abs(curr - val) < Math.abs(prev - val) ? curr : prev);
     const highlightResPill = (val) => {
       resPills.forEach(pill => pill.classList.remove('active'));
       const active = document.querySelector(`.single-scene-res-pill[data-res="${val}"]`);
@@ -509,7 +507,7 @@ class HUD {
       if (resInput && document.activeElement !== resInput) {
         resInput.value = res;
       }
-      highlightResPill(nearestPreset(res));
+      highlightResPill(res);
       return res;
     };
     const applyResolutionChange = async (value, { rebuild = true } = {}) => {
@@ -826,7 +824,7 @@ class HUD {
     const container = viewer?.tilesContainer;
     if (!viewer || !container) return;
 
-    const vox = container.getObjectByName('singleSceneVoxels');
+    const vox = container.getObjectByName('singleSceneVoxels') || container.getObjectByName('buildingOverview');
     document.querySelector('#single-scene-tile-controls').hidden = showVoxels || viewer.gltfArray.length < 2;
     viewer.render();
     const lastTile = Number(document.querySelector('#single-scene-tile-slider').value);
@@ -890,24 +888,75 @@ class HUD {
     await new Promise(resolve => requestAnimationFrame(resolve));
     if (myVersion !== this._ssVoxVersion || viewer.destroyed || viewer.tilesContainer !== container) return;
 
+    // Prepare counter-rotation so only sampling orientation changes
+    const pivot = containerBox.getCenter(new THREE.Vector3());
+    const Tneg = new THREE.Matrix4().makeTranslation(-pivot.x, -pivot.y, -pivot.z);
+    const RyInv = new THREE.Matrix4().makeRotationY(THREE.MathUtils.degToRad(-rotDeg));
+    const Tpos = new THREE.Matrix4().makeTranslation(pivot.x, pivot.y, pivot.z);
+    const counterM = new THREE.Matrix4().multiplyMatrices(Tpos, new THREE.Matrix4().multiplyMatrices(RyInv, Tneg));
+
+    // world -> container-local + attach (after counter-rotation)
+    const inv = new THREE.Matrix4().copy(container.matrixWorld).invert();
+    // Combined matrix that we apply to geometry; use same to rebase voxelGrid
+    const Mreb = new THREE.Matrix4().multiplyMatrices(inv, counterM);
+
+    const method = getActiveVoxelMethod();
+    const stale = () => myVersion !== this._ssVoxVersion || viewer.destroyed || viewer.tilesContainer !== container;
+    const key = [computedResolution, rotDeg, method].join('/');
+    if (old?.userData.buildKey === key && viewer.voxelizer?._voxelGrid) {
+      this._setSingleSceneVisibility(state.vox);
+      this._logSingleScene(`Voxels ready (${viewer.voxelizer.voxelCount})`);
+      return;
+    }
+
+    // Start a small overview in parallel, so even multi-million cell jobs
+    // become navigable before the export grid finishes. Reuse it on resizes.
+    const common = { model: source, renderer: viewer.renderer, scene: viewer.scene,
+      renderMode: 'packed', preRotateYDeg: rotDeg };
+    const controllers = [];
+    let preview, canceled = false;
+    const cancel = () => {
+      canceled = true;
+      for (const job of controllers) job.terminate();
+      if (preview) { dispose(preview); preview = null; }
+    };
+    viewer._voxelController = { terminate: cancel };
+    const onStart = controller => canceled ? controller.terminate() : controllers.push(controller);
+    const overviewRes = computedResolution >= 1300 ? 448 : 0;
+    const overviewKey = [overviewRes, rotDeg].join('/');
+    const reuse = overviewRes && old?.userData.overviewKey === overviewKey;
+    const overview = !overviewRes || reuse ? null : voxelizeModel({
+      ...common, resolution: overviewRes, needGrid: false, method: '2.5d-scan', onStart,
+    }).then(result => {
+      const mesh = result.voxelMesh;
+      if (stale() || canceled || !mesh?.children.length) { dispose(mesh); return; }
+      preview = mesh;
+      if (!old && state.vox) {
+        mesh.applyMatrix4(Mreb);
+        mesh.traverse(node => node.layers.set(1));
+        mesh.name = 'buildingOverview';
+        for (const tile of viewer.gltfArray) tile.scene.visible = false;
+        container.add(mesh);
+        viewer.render();
+      }
+    }).catch(error => {
+      if (!canceled) console.warn('Overview unavailable', error.message);
+    });
     let vox;
     try {
       vox = await voxelizeModel({
-        model: source,
-        renderer: viewer.renderer,
-        scene: viewer.scene,
-        resolution: computedResolution,
-        needGrid: true,
-        renderMode: 'packed',
-        method: getActiveVoxelMethod(),
+        ...common, resolution: computedResolution, needGrid: true, method, onStart,
         onProgress: (message, fraction) => {
-          if (myVersion === this._ssVoxVersion && !viewer.destroyed) this._logSingleScene(message, fraction);
-        },
-        onStart: controller => { viewer._voxelController = controller; },
-        preRotateYDeg: rotDeg
+          if (!stale()) this._logSingleScene(message, fraction);
+        }
       });
-    } catch (e) {
-      if (myVersion === this._ssVoxVersion && !viewer.destroyed && !/cancelled/i.test(e.message)) this._logSingleScene(`Voxelization error: ${e?.message || e}`);
+      await overview;
+    } catch (error) {
+      cancel();
+      if (!stale()) {
+        this._setSingleSceneVisibility(state.vox);
+        if (!/cancelled/i.test(error.message)) this._logSingleScene(`Voxelization error: ${error.message || error}`);
+      }
       return;
     }
 
@@ -927,26 +976,30 @@ class HUD {
     }
 
     if (!vox || !vox.voxelMesh) {
+      cancel();
+      this._setSingleSceneVisibility(state.vox);
       this._logSingleScene('? Voxelizer returned no geometry');
       return;
     }
     const voxelMesh = vox.voxelMesh;
+    voxelMesh.userData.buildKey = key;
+    const overviewChildren = reuse ? old.children.filter(child => child.userData.overview) : [...(preview?.children ?? [])];
+    if (overviewChildren.length) {
+      voxelMesh.userData.overviewUnit = overviewChildren[0].scale.x;
+      voxelMesh.userData.overviewKey = overviewKey;
+      for (const child of overviewChildren) {
+        child.userData.overview = true;
+        voxelMesh.add(child);
+      }
+    }
+    preview?.removeFromParent();
+    preview = null;
+    viewer._voxelController = null;
 
 
     // Preserve original vertex-color material BEFORE any MC swap
     voxelMesh.traverse(n => { if (n.isMesh && !n.userData.origMat) n.userData.origMat = n.material; });
 
-    // Prepare counter-rotation so only sampling orientation changes
-    const pivot = containerBox.getCenter(new THREE.Vector3());
-    const Tneg = new THREE.Matrix4().makeTranslation(-pivot.x, -pivot.y, -pivot.z);
-    const RyInv = new THREE.Matrix4().makeRotationY(THREE.MathUtils.degToRad(-rotDeg));
-    const Tpos = new THREE.Matrix4().makeTranslation(pivot.x, pivot.y, pivot.z);
-    const counterM = new THREE.Matrix4().multiplyMatrices(Tpos, new THREE.Matrix4().multiplyMatrices(RyInv, Tneg));
-
-    // world -> container-local + attach (after counter-rotation)
-    const inv = new THREE.Matrix4().copy(container.matrixWorld).invert();
-    // Combined matrix that we apply to geometry; use same to rebase voxelGrid
-    const Mreb = new THREE.Matrix4().multiplyMatrices(inv, counterM);
     voxelMesh.applyMatrix4(Mreb);
     voxelMesh.traverse(node => node.layers.set(1));
 

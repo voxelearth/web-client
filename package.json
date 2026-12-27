@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "benchmark:voxel": "node scripts/benchmark-performance.mjs",
-    "test:mesher": "node scripts/test-greedy-mesher.mjs && node scripts/test-preview-batches.mjs",
+    "test:mesher": "node scripts/test-greedy-mesher.mjs && node scripts/test-preview-batches.mjs && node scripts/test-sparse-palette.mjs",
     "test:lod": "node scripts/test-voxel-lod.mjs",
     "test:textures": "node scripts/test-textured-voxels.mjs",
     "benchmark:earth": "node scripts/benchmark-earth-browser.mjs",
@@ -21,7 +21,7 @@
     "benchmark:export": "node scripts/benchmark-export.mjs",
     "test:large-exports": "node scripts/test-large-exports-browser.mjs",
     "test:progress": "node scripts/test-scene-progress.mjs",
-    "test:sparse": "node scripts/test-sparse-hits.mjs",
+    "test:sparse": "node scripts/test-sparse-hits.mjs && node scripts/test-sparse-pages.mjs && node scripts/test-slices.mjs",
     "test:downloads": "npm run build && node scripts/test-production-downloads.mjs",
     "test:open-terrain": "npm run build && node scripts/test-open-terrain.mjs",
     "test:live": "node scripts/test-single-scene-live.mjs"

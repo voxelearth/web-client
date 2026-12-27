@@ -46,14 +46,17 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes 
     batch.count = 0;
   }
 
-  const point = [0, 0, 0];
+  // Batch by material. The common case of a single material (all colored
+  // exports) can reuse the active writer without a map lookup for each face.
+  let current;
   function onQuad(base, d, u, v, plane, i, j, w, h, sign, id) {
     const key = blocks ? (id & 0xffffff) - 1 : 0;
-    let batch = byMaterial.get(key);
+    let batch = current?.key === key ? current : byMaterial.get(key);
     if (!batch) {
       batch = allocate({ count: 0, key }, blocks ? 64 : MAX_QUADS);
       byMaterial.set(key, batch);
     }
+    current = batch;
     if (batch.count === batch.capacity) {
       if (batch.capacity === limit) flush(batch);
       else allocate(batch, batch.capacity * 2);
@@ -62,38 +65,50 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes 
       batch.min = [Infinity, Infinity, Infinity];
       batch.max = [-Infinity, -Infinity, -Infinity];
     }
-    const { positions, words } = batch;
-    let at = batch.count++ * stride * 4;
-    point[d] = plane;
-    for (let c = 0; c < 4; c++, at += stride) {
-      // Reverse the corner order for back faces so all batches use CCW.
-      const corner = sign > 0 ? c : (5 - c) & 3;
-      point[u] = i + (corner === 1 || corner === 2 ? w : 0);
-      point[v] = j + (corner >= 2 ? h : 0);
-      for (let a = 0; a < 3; a++) {
-        positions[at + a] = base[a] + point[a];
-        if (corner === 0) batch.min[a] = Math.min(batch.min[a], positions[at + a]);
-        if (corner === 2) batch.max[a] = Math.max(batch.max[a], positions[at + a]);
-      }
-      if (blocks) {
-        // Axis pairs match the preview shader; use integer voxel distances
-        // to avoid UV drift on merged rectangles far from the origin.
-        const x = point[u] - i, y = point[v] - j;
-        positions[at + 3] = d === 0 ? sign * y : d === 1 ? y : sign * x;
-        positions[at + 4] = d === 0 ? x : d === 1 ? sign * x : y;
-      } else words[at + 3] = id;
+    const { positions: p, words, min, max } = batch;
+    const a = batch.count++ * stride * 4;
+    const b = a + stride, c = b + stride, e = c + stride;
+    const depth = base[d] + plane;
+    const lo = base[u] + i, bottom = base[v] + j;
+    // Reverse the U axis on back faces to preserve counterclockwise winding.
+    const x0 = sign > 0 ? 0 : w, x1 = w - x0;
+    p[a + d] = p[b + d] = p[c + d] = p[e + d] = depth;
+    p[a + u] = p[e + u] = lo + x0;
+    p[b + u] = p[c + u] = lo + x1;
+    p[a + v] = p[b + v] = bottom;
+    p[c + v] = p[e + v] = bottom + h;
+    min[d] = Math.min(min[d], depth);
+    min[u] = Math.min(min[u], lo);
+    min[v] = Math.min(min[v], bottom);
+    max[d] = Math.max(max[d], depth);
+    max[u] = Math.max(max[u], lo + w);
+    max[v] = Math.max(max[v], bottom + h);
+    if (!blocks) {
+      words[a + 3] = words[b + 3] = words[c + 3] = words[e + 3] = id;
+    } else {
+      // Match the preview shader's orientation and repeat once per cell.
+      const horizontal = d === 2 ? 3 : 4, vertical = 7 - horizontal;
+      const scale = d === 0 ? 1 : sign;
+      p[a + horizontal] = p[e + horizontal] = scale * x0;
+      p[b + horizontal] = p[c + horizontal] = scale * x1;
+      p[a + vertical] = p[b + vertical] = 0;
+      p[c + vertical] = p[e + vertical] = d === 0 ? sign * h : h;
     }
   }
 
   onProgress?.('Indexing voxel surfaces…', 0);
   let last = -1;
-  meshExportGrid(grid, blocks, { onQuad, onChunk(index, total) {
-    const fraction = index / total;
-    if (fraction - last >= .01) {
-      last = fraction;
-      onProgress?.('Meshing voxel surfaces…', .08 + fraction * (blocks ? .72 : .88));
-    }
-  } });
+  meshExportGrid(grid, blocks, {
+    onQuad,
+    onIndex: fraction => onProgress?.('Indexing voxel surfaces…', fraction * .08),
+    onChunk(index, total) {
+      const fraction = index / total;
+      if (fraction - last >= .01) {
+        last = fraction;
+        onProgress?.('Meshing voxel surfaces…', .08 + fraction * (blocks ? .72 : .88));
+      }
+    },
+  });
   if (!byMaterial.size) throw new Error('No visible voxels to export');
   for (const batch of byMaterial.values()) {
     flush(batch);
@@ -178,29 +193,44 @@ async function encodePage(page, blocks, matrix, onProgress) {
   ], { type: 'model/gltf-binary' });
 }
 
+// The palette snapshot owns each UV rectangle. Reuse PNGs across repeated
+// exports and ZIP pages without retaining superseded palette snapshots.
+const blockImages = new WeakMap();
+
 async function embedTextures(doc, batches, palette, append, onProgress) {
   doc.samplers = [{ magFilter: 9728, minFilter: 9728, wrapS: 10497, wrapT: 10497 }];
   doc.images = [];
   doc.textures = [];
   const byName = new Map(BLOCKS.map(block => [block.name, block.uv]));
-  const response = await fetch('/vanilla.png');
-  if (!response.ok) throw new Error('Unable to load the Minecraft texture atlas');
-  const atlas = await createImageBitmap(await response.blob());
-  try {
-    const canvas = new OffscreenCanvas(16, 16);
-    const ctx = canvas.getContext('2d');
-    for (const [key, { material }] of batches) {
-      const name = palette[key], rect = byName.get(name);
-      if (!rect) throw new Error('Missing texture for ' + name);
-      ctx.clearRect(0, 0, 16, 16);
-      ctx.drawImage(atlas, rect.offsetX * atlas.width, rect.offsetY * atlas.height,
-        rect.repeatX * atlas.width, rect.repeatY * atlas.height, 0, 0, 16, 16);
-      const png = await canvas.convertToBlob({ type: 'image/png' });
-      doc.images.push({ bufferView: append(png), mimeType: 'image/png' });
-      doc.textures.push({ sampler: 0, source: material });
-      doc.materials[material].name = name;
-      doc.materials[material].pbrMetallicRoughness = { baseColorTexture: { index: material }, metallicFactor: 0 };
-      onProgress?.('Packing block textures…', .8 + .18 * (material + 1) / batches.size);
-    }
-  } finally { atlas.close(); }
+  const textures = Array.from(batches, ([key, { material }]) => {
+    const name = palette[key], rect = byName.get(name);
+    if (!rect) throw new Error('Missing texture for ' + name);
+    return { material, name, rect };
+  });
+  const missing = textures.filter(t => !blockImages.has(t.rect));
+  if (missing.length) {
+    const response = await fetch('/vanilla.png');
+    if (!response.ok) throw new Error('Unable to load the Minecraft texture atlas');
+    const atlas = await createImageBitmap(await response.blob());
+    try {
+      // Encode a bounded set concurrently, then append in material order.
+      const canvases = Array.from({ length: Math.min(8, missing.length) }, () => new OffscreenCanvas(16, 16));
+      for (let i = 0; i < missing.length; i += canvases.length) {
+        await Promise.all(missing.slice(i, i + canvases.length).map(async ({ rect }, index) => {
+          const canvas = canvases[index], ctx = canvas.getContext('2d');
+          ctx.clearRect(0, 0, 16, 16);
+          ctx.drawImage(atlas, rect.offsetX * atlas.width, rect.offsetY * atlas.height,
+            rect.repeatX * atlas.width, rect.repeatY * atlas.height, 0, 0, 16, 16);
+          blockImages.set(rect, await canvas.convertToBlob({ type: 'image/png' }));
+        }));
+        onProgress?.('Packing block textures…', .8 + .18 * Math.min(1, (i + canvases.length) / missing.length));
+      }
+    } finally { atlas.close(); }
+  }
+  for (const { material, name, rect } of textures) {
+    doc.images.push({ bufferView: append(blockImages.get(rect)), mimeType: 'image/png' });
+    doc.textures.push({ sampler: 0, source: material });
+    doc.materials[material].name = name;
+    doc.materials[material].pbrMetallicRoughness = { baseColorTexture: { index: material }, metallicFactor: 0 };
+  }
 }
