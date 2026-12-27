@@ -5,7 +5,7 @@ import { meshExportGrid } from './voxel-export-surface.js';
 
 // All batches share one index pattern. Keep the largest vertex below 65535,
 // which glTF reserves for primitive restart in UNSIGNED_SHORT accessors.
-const MAX_QUADS = 8192;
+const MAX_QUADS = 16383;
 const padding = n => (4 - n % 4) % 4;
 function checkLength(length) {
   if (length > 0xffffffff) throw new Error('GLB files must be smaller than 4 GiB. Export a smaller area or reduce voxel density.');
@@ -15,7 +15,10 @@ function checkLength(length) {
 // No second scene graph, duplicate index streams, or final contiguous buffer.
 export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes = 0xfe000000) {
   const byMaterial = new Map();
-  const limit = blocks ? 2048 : MAX_QUADS;
+  // Each material has its own growable vertex buffer. Use the full 16-bit
+  // range for small palettes, but keep the working set bounded on city scenes.
+  const materials = blocks?.palette.length ?? 1;
+  const limit = materials <= 8 ? MAX_QUADS : materials <= 32 ? 4096 : 2048;
   const pages = [[]];
   let pageSize = 0;
   const stride = blocks ? 5 : 4;
@@ -59,7 +62,7 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes 
     current = batch;
     if (batch.count === batch.capacity) {
       if (batch.capacity === limit) flush(batch);
-      else allocate(batch, batch.capacity * 2);
+      else allocate(batch, Math.min(limit, batch.capacity * 2));
     }
     if (!batch.count) {
       batch.min = [Infinity, Infinity, Infinity];

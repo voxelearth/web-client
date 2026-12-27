@@ -156,6 +156,7 @@ try {
     await page.click(glb ? '#export-glb-btn' : '#single-scene-export-btn');
     const download = await pending;
     assert.equal(await download.failure(),null);
+    const downloadMs = Math.round(performance.now() - dt);
     const archive = download.suggestedFilename().endsWith('.zip');
     assert.ok(archive || download.suggestedFilename().endsWith('.' + (glb ? 'glb' : type)));
     const file = await download.path(), size = (await stat(file)).size;
@@ -166,9 +167,32 @@ try {
     else if (glb) {
       assert.equal(header.toString('ascii',0,4),'glTF');
       assert.equal(header.readUInt32LE(8),size);
+      // Read only GLB metadata, even for files that approach 4 GiB.
+      const glbFile = await open(file, 'r');
+      try {
+        const chunk = Buffer.alloc(8);
+        await glbFile.read(chunk, 0, 8, 12);
+        assert.equal(chunk.readUInt32LE(4), 0x4e4f534a);
+        const json = Buffer.alloc(chunk.readUInt32LE(0));
+        await glbFile.read(json, 0, json.length, 20);
+        const doc = JSON.parse(json.toString());
+        const primitives = doc.meshes.flatMap(mesh => mesh.primitives);
+        assert.ok(primitives.length);
+        for (const view of doc.bufferViews) {
+          assert.ok((view.byteOffset || 0) + view.byteLength <= doc.buffers[view.buffer].byteLength);
+        }
+        if (type !== 'original') for (const { attributes, indices } of primitives) {
+          const positions = doc.accessors[attributes.POSITION];
+          assert.ok(positions.count <= 65535);
+          assert.equal(positions.count * 1.5, doc.accessors[indices].count);
+          assert.ok(attributes[type === 'colored' ? 'COLOR_0' : 'TEXCOORD_0'] != null);
+        }
+        if (type === 'textured') assert.ok(doc.images?.length);
+        console.log(type, primitives.length, 'GLB primitives');
+      } finally { await glbFile.close(); }
     } else if (type === 'mcfunction') assert.equal(header.toString('ascii',0,8),'setblock');
     else assert.equal(header.readUInt16BE(0),0x1f8b);
-    console.log(type, download.suggestedFilename(), size, 'bytes', Math.round(performance.now()-dt), 'ms');
+    console.log(type, download.suggestedFilename(), size, 'bytes', downloadMs, 'ms');
     await download.delete();
   }
   assert.deepEqual(errors,[]);
