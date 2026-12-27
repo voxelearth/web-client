@@ -1,0 +1,11 @@
+#scene-location { display: flex; align-items: stretch; gap: 6px; position: relative; margin-bottom: 8px; }
+#scene-location #single-scene-coords { margin-top: 0; flex: 1; }
+#scene-location-search { border: var(--edge); padding: 5px 10px; border-radius: 7px; color: var(--accent); background: #75edc110; font-weight: 550; }
+#scene-location-results {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 2;
+  max-height: min(142px, 24dvh); overflow: auto; overscroll-behavior: contain;
+  border-radius: 8px; background: var(--panel); border: var(--edge); box-shadow: 0 6px 20px #0006;
+}
+#scene-location-results [role=option] { display: flex; align-items: center; padding: 7px 10px; min-height: 44px; cursor: pointer; overflow-wrap: anywhere; }
+#scene-location-results :is([aria-selected=true], [role=option]:hover), #scene-location-search:hover { background: #75edc124; }
+#scene-location-status:not(:empty) { margin-bottom: 8px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }

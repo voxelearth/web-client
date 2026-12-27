@@ -30,6 +30,17 @@ try {
   }
   await page.locator('#open-scene').click();
   await page.waitForFunction(() => window.singleSceneViewer !== undefined);
+  const currentSection = page.locator('#scene-nav [aria-current="location"]');
+  assert.equal(await currentSection.textContent(), 'Area');
+  const glb = page.locator('#export-glb-btn');
+  assert.equal(await glb.textContent(), 'Export colored voxels as GLB');
+  const toggle = id => page.locator('#toggle-' + id).evaluate(el => el.click());
+  await toggle('mc');
+  assert.equal(await glb.textContent(), 'Export Minecraft blocks as GLB');
+  await toggle('vox');
+  assert.equal(await glb.textContent(), 'Export original tiles as GLB');
+  await toggle('vox');
+  assert.equal(await glb.textContent(), 'Export colored voxels as GLB');
   await page.evaluate(async () => {
     const { reportSceneProgress } = await import('/src/scene-progress.js');
     window.report = reportSceneProgress;
@@ -46,7 +57,19 @@ try {
     assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width && bounds.y + bounds.height <= height);
     assert.ok(await page.locator('#scene-fields').evaluate(el => el.scrollWidth <= el.clientWidth));
     assert.deepEqual(await page.locator('#scene-nav button').allTextContents(), ['Area', 'Voxels', 'Export']);
+    await page.locator('[data-section="capture-area"]').click();
+    assert.equal(await currentSection.textContent(), 'Area');
+    if (width <= 768 || height <= 600) {
+      assert.ok(await page.locator('#single-scene-fetch').evaluate(button => {
+        const rect = button.getBoundingClientRect();
+        const fields = document.querySelector('#scene-fields');
+        const sheet = fields.getBoundingClientRect();
+        return fields.scrollTop === 0 && rect.top >= sheet.top && rect.bottom <= sheet.bottom + 1 &&
+          document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === button;
+      }), 'Fetch Tiles must be reachable without scrolling at ' + width + 'x' + height);
+    }
     await page.locator('[data-section="single-scene-voxel-controls"]').click();
+    assert.equal(await currentSection.textContent(), 'Voxels');
     const options = page.locator('#single-scene-voxel-controls h3 #single-scene-options');
     await options.click();
     const popup = page.locator('#settings-menu .glass');
@@ -62,9 +85,15 @@ try {
     await page.keyboard.press('Escape');
     await popup.waitFor({ state: 'hidden' });
     assert.equal(await options.getAttribute('aria-expanded'), 'false');
+    assert.equal(await currentSection.textContent(), 'Voxels');
+    await page.locator('#scene-fields').evaluate(el => el.scrollTop = el.scrollHeight);
+    await page.locator('[data-section="scene-export"][aria-current]').waitFor();
+    await page.locator('#scene-fields').evaluate(el => el.scrollTop = 0);
+    await page.locator('[data-section="capture-area"][aria-current]').waitFor();
 
   }
   await page.locator('[data-section="scene-export"]').click();
+  assert.equal(await currentSection.textContent(), 'Export');
   assert.ok(await page.locator('#scene-fields').evaluate(el => el.scrollTop > 0));
   await page.locator('#single-scene-panel-toggle').click();
   assert.ok(await progress.isVisible());

@@ -424,15 +424,22 @@
       <progress aria-label="Current task" max="1"></progress>
     </div>
     <nav id="scene-nav" aria-label="Scene sections">
-      <button data-section="capture-area">Area</button>
+      <button data-section="capture-area" aria-current="location">Area</button>
       <button data-section="single-scene-voxel-controls">Voxels</button>
       <button data-section="scene-export">Export</button>
     </nav>
     <div id="scene-fields" class="single-scene-scroll">
       <section id="capture-area">
         <h3><span data-icon="pin" aria-hidden="true"></span> Capture area</h3>
+        <div id="scene-location">
+          <input id="single-scene-coords" type="search" enterkeyhint="search" autocomplete="off"
+            aria-label="Search places or coordinates" placeholder="Place or latitude, longitude"
+            aria-describedby="scene-location-status" aria-controls="scene-location-results" aria-expanded="false" role="combobox" aria-autocomplete="list" />
+          <button type="button" id="scene-location-search">Search</button>
+          <div id="scene-location-results" role="listbox" aria-label="Matching places" hidden></div>
+        </div>
+        <div id="scene-location-status" role="status"></div>
         <div id="single-scene-map" aria-label="Select a location"></div>
-        <input id="single-scene-coords" aria-label="Latitude and longitude" placeholder="Latitude, longitude" />
         <div class="scene-field">
           <label for="single-scene-radius">Radius</label>
           <input id="single-scene-radius-value" aria-label="Radius in meters" type="number" min="20" max="3000" value="500" inputmode="numeric" /> m
@@ -446,7 +453,9 @@
           <input id="single-scene-sse" type="range" min="2" max="64" value="20" class="slider">
           <div class="flex justify-between text-xs text-white/60"><span>More detail</span><span>Fewer tiles</span></div>
         </div>
-        <button id="single-scene-fetch" class="primary">Fetch Tiles</button>
+        <div class="scene-fetch-action">
+          <button id="single-scene-fetch" class="primary">Fetch Tiles</button>
+        </div>
         <div id="single-scene-tile-controls" hidden>
           <label for="single-scene-tile-slider">Tiles <span id="single-scene-tile-count">0</span></label>
           <input id="single-scene-tile-slider" type="range" min="-1" max="100" value="100" class="slider" />
@@ -521,7 +530,7 @@
           <label class="flex items-center gap-2 text-xs mb-2">
             <input type="checkbox" id="scene-glb-zip"> Compress GLB as ZIP
           </label>
-          <button id="export-glb-btn" class="primary" disabled>Export Current Scene as GLB</button>
+          <button id="export-glb-btn" class="primary" disabled>Export colored voxels as GLB</button>
         </div>
       </section>
     </div>

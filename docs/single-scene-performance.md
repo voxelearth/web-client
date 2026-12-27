@@ -2,9 +2,17 @@
 
 ## Implementation
 
-Single Scene now uses the map's packed greedy preview. Asking for an export grid
-no longer switches voxelization back to expanded geometry. The retained export
-grid stores only occupied cells: a 32-bit index and packed color, normally eight
+Single Scene uses packed greedy geometry for small scenes. At an effective
+resolution of 1,500 or more, large 2.5D scan sections with at least 300,000
+hits can use WebGL2 ray traversal on devices supporting 4096-wide textures.
+The renderer groups 8³ occupancy masks into 64³ and 256³ regions, skips empty
+space and tests individual occupied voxels. It draws region bounds, so
+renderer triangle counts describe those bounds. The full voxel count and
+export surface remain independent of the number of rendered triangles.
+Single Scene samples the center of each pixel to avoid multisampling seams
+between neighboring regions.
+
+The retained grid stores a 32-bit index and packed color, normally eight
 bytes per occupied voxel. Extremely large index ranges use 64-bit indices.
 Replacing a preview preserves the old mesh until the new result is attached;
 cancelled or stale builds cannot replace a newer result. Minecraft toggles reuse
@@ -66,7 +74,10 @@ full-resolution grid. At 1,500 or higher, the 2.5D scan can run in two to
 four workers depending on browser memory and CPU hints. Each worker owns
 whole chunks and samples one adjacent layer to avoid internal faces.
 
-Set VOXEL_RADIUS to 2000 to test a 2 km radius with the expanded USGS fixture.
+Set VOXEL_RADIUS to 3000 and VOXEL_DENSITY to 1024 for a 3 km USGS test.
+Run `node scripts/test-brick-renderer.mjs` to compare the full-detail renderer
+with colored cubes and independently traced rays. The location, viewport
+and controls checks are in `scripts/test-scene-{location,viewport,progress}.mjs`.
 Set VOXEL_GLB_ZIP to 1 to exercise compressed GLB downloads.
 Set VOXEL_DENSITY to 512 or 1024 for the live and open-terrain tests. Set
 VOXEL_BASE_URL to test an existing deployment. The open-terrain test routes

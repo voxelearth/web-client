@@ -1,3 +1,4 @@
+import { createBrickMesh } from './brick-renderer.js';
 import * as THREE from 'three';
 import { createPackedVoxelMesh } from './packed-voxel-renderer.js';
 
@@ -399,6 +400,13 @@ async function rebuildWorkerGeometry(result, serializeStartedAt, workerPostedAt,
     await (mainThreadPolicy.waitForIdle?.() ?? nextFrame());
   }
 
+  if (result.brickPages?.length) {
+    const voxelMesh = new THREE.Group();
+    voxelMesh.userData.renderMode = 'voxel-bricks';
+    for (const page of result.brickPages) voxelMesh.add(createBrickMesh(page, result.voxelGrid));
+    return { voxelMesh, voxelCount: result.voxelCount, _voxelGrid: hydrateVoxelGrid(result),
+      stats: { ...result.stats, totalMs: nowMs() - serializeStartedAt } };
+  }
   if (result.packedChunks?.length || result.instanceChunks?.length) {
     const packed = !!result.packedChunks?.length;
     const chunks = packed ? result.packedChunks : result.instanceChunks;
@@ -794,7 +802,7 @@ async function voxelizeSlices(options, count) {
   }
 }
 
-function voxelizeModelWithWorker({ slice, model, serializedModel = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
+function voxelizeModelWithWorker({ brickView, slice, model, serializedModel = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
   return new Promise((resolve, reject) => {
     const serializeStartedAt = nowMs();
     const payload = serializedModel ?? serializeModel(model, { preRotateYDeg });
@@ -810,7 +818,7 @@ function voxelizeModelWithWorker({ slice, model, serializedModel = null, resolut
     // Reuse workers for JS/WASM as well as WebGPU: repeated LOD builds keep
     // their module/JIT/WASM startup warm and share one cancellable queue.
     enqueueSharedWebGpuWorkerJob({
-        payload: { modelData: payload, resolution, needGrid, method, renderMode, slice, progress: !!onProgress },
+        payload: { modelData: payload, resolution, needGrid, method, renderMode, brickView, slice, progress: !!onProgress },
         transfers,
         onStart, onProgress,
         serializeStartedAt,
@@ -858,7 +866,7 @@ async function voxelizeModelWithWebGpu({ model, renderer, resolution = 200, need
   };
 }
 
-export async function voxelizeModel({ model, renderer = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
+export async function voxelizeModel({ brickView = false, model, renderer = null, resolution = 200, needGrid = false, method = '2.5d-scan', renderMode = 'mesh', onStart, onProgress, preRotateYDeg = 0, mainThreadPolicy = null }) {
   // Packed shaders target WebGL2; Three's WebGPU renderer needs conventional
   // geometry. Export grids can accompany either representation.
   if (renderMode === 'packed' && renderer?.isWebGPURenderer) {
@@ -902,7 +910,7 @@ export async function voxelizeModel({ model, renderer = null, resolution = 200, 
     // fourth pool slot while the other sections are still rasterizing.
     const count = resolution >= 4096 && cores >= 12 && memory >= 8 ? 4
       : cores >= 8 && memory >= 8 ? 3 : cores >= 4 && memory >= 4 ? 2 : 1;
-    if (count > 1) return voxelizeSlices({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy }, count);
+    if (count > 1) return voxelizeSlices({ brickView, model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy }, count);
   }
-  return voxelizeModelWithWorker({ model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy });
+  return voxelizeModelWithWorker({ brickView, model, resolution, needGrid, method, renderMode, onStart, onProgress, preRotateYDeg, mainThreadPolicy });
 }

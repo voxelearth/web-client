@@ -10,6 +10,7 @@ import { VoxelExportSession, downloadExport } from './voxel-export.js';
 import { getPackedBlockResources, getMinecraftBrightnessBias } from './assignToBlocksForGLB.js';
 import { setPackedVoxelTextures } from './packed-voxel-renderer.js';
 import { renderPixelRatio } from './mobile-ui.js';
+import { frameScene, sceneFitDistance, sceneViewport } from './scene-viewport.js';
 
 const LEGACY_SRGB_ENCODING = 3001;
 
@@ -27,8 +28,11 @@ export class SingleSceneViewer {
 			camera.layers.enable(1);
 		} catch (e) { /* ignore if layers unsupported */ }
 
-		const renderer = new THREE.WebGLRenderer({ antialias: true });
-				renderer.setSize(window.innerWidth, window.innerHeight);
+		// Full-detail ray hits cover a pixel at its center. MSAA of the
+		// enclosing boxes would leave seams between adjacent regions.
+		const renderer = new THREE.WebGLRenderer({ antialias: false });
+		renderer.domElement.classList.add('single-scene-canvas');
+		renderer.setClearColor(0x0b1118);
 				// Use sRGB color space so GLTF colors match expected appearance
 				if (THREE.SRGBColorSpace !== undefined) {
 					renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -53,6 +57,11 @@ export class SingleSceneViewer {
 
 		this._resize = this.resizeCanvas.bind(this);
 		window.addEventListener('resize', this._resize);
+		this._panel = document.querySelector('#single-scene-panel');
+		if (this._panel) {
+			this._panelResize = new ResizeObserver(this._resize);
+			this._panelResize.observe(this._panel);
+		}
 		this.scene = scene;
 		this.camera = camera;
 		this.renderer = renderer;
@@ -94,11 +103,32 @@ export class SingleSceneViewer {
 	}
 
 	resizeCanvas() {
-		const { camera, renderer } = this;
-		camera.aspect = window.innerWidth / window.innerHeight;
+		if (this.destroyed) return;
+		const { camera, controls, renderer, _panel: panel } = this;
+		const rect = sceneViewport(window.innerWidth, window.innerHeight,
+			panel?.getBoundingClientRect(), panel?.classList.contains('is-collapsed'),
+			document.querySelector('#camera-controls')?.getBoundingClientRect(),
+			document.querySelector('#composer-hint')?.getBoundingClientRect());
+		const { left, top, width, height } = rect;
+		const ratio = renderPixelRatio();
+		const old = this._viewportRect;
+		if (old && old.left === left && old.top === top && old.width === width &&
+			old.height === height && old.ratio === ratio) return;
+		this._viewportRect = { ...rect, ratio };
+		const aspect = width / height;
+		const box = this._sourceInfo?.containerBox;
+		if (box && aspect !== camera.aspect) {
+			// Preserve the user's orbit, pan and relative zoom across panel toggles.
+			const factor = sceneFitDistance(box, camera.fov, aspect) / sceneFitDistance(box, camera.fov, camera.aspect);
+			camera.position.sub(controls.target).multiplyScalar(factor).add(controls.target);
+			controls.update();
+		}
+		camera.aspect = aspect;
 		camera.updateProjectionMatrix();
-		renderer.setSize(window.innerWidth, window.innerHeight);
-		renderer.setPixelRatio(renderPixelRatio());
+		Object.assign(renderer.domElement.style, {
+			left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px',
+		});
+		renderer.setDrawingBufferSize(width, height, ratio);
 		this.render();
 	}
 
@@ -206,21 +236,8 @@ export class SingleSceneViewer {
 
 		if (this._debugTilesOn) this._ensureDebugHelpers();
 		else this._clearDebugHelpers();
-		this._frame(containerBox);
+		if (!containerBox.isEmpty()) frameScene(containerBox, camera, controls);
 		this.render();
-	}
-
-	_frame(box) {
-		const { camera, controls } = this;
-		if (box.isEmpty()) return;
-		const center = box.getCenter(new THREE.Vector3());
-		const size   = box.getSize(new THREE.Vector3());
-		const maxDim = Math.max(size.x, size.y, size.z);
-		const fov    = THREE.MathUtils.degToRad(camera.fov);
-		const dist   = Math.max(0.6, (maxDim * 0.5) / Math.tan(fov * 0.5));
-		camera.position.copy(center).add(new THREE.Vector3(dist, dist * 0.4, dist));
-		controls.target.copy(center);
-		controls.update();
 	}
 
 	async generateCombineGltf(onProgress, compress = false) {
@@ -261,6 +278,7 @@ export class SingleSceneViewer {
 		} else {
 			for (const mesh of this.voxelMeshes) setPackedVoxelTextures(mesh, this._blockResources, this._mcEnabled);
 		}
+		this.onExportModeChange?.();
 		this.render();
 	}
 
@@ -285,6 +303,7 @@ export class SingleSceneViewer {
 		this.destroyed = true;
 		cancelAnimationFrame(this._animationFrame);
 		window.removeEventListener('resize', this._resize);
+		this._panelResize?.disconnect();
 		this.controls.removeEventListener('change', this._invalidate);
 		document.removeEventListener('visibilitychange', this._invalidate);
 		this.renderer.domElement.removeEventListener('webglcontextrestored', this._invalidate);

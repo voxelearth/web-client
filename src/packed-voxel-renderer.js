@@ -44,6 +44,25 @@ void main() {
   gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
 }`;
 
+// Full-detail ray hits and conventional quads use identical block mapping.
+export const blockShading = `  if (blockTextured) {
+    vec3 srgb = mix(color * 12.92, 1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, greaterThan(color, vec3(0.0031308)));
+    uvec3 bin = uvec3(clamp(floor(srgb * vec3(32.0, 64.0, 32.0)), vec3(0.0), vec3(31.0, 63.0, 31.0)));
+    uint key = bin.x + 32u * (bin.y + 64u * bin.z);
+    vec4 rect = texelFetch(blockRects, ivec2(int(key & 255u), int(key >> 8u)), 0);
+    uint axis = faceDirection >> 1u;
+    float sign = (faceDirection & 1u) != 0u ? 1.0 : -1.0;
+    vec2 uv = axis == 0u ? vec2(sign * faceUV.y, faceUV.x)
+      : axis == 1u ? vec2(faceUV.y, sign * faceUV.x) : vec2(sign * faceUV.x, faceUV.y);
+    // Resolve the nearest texel before adding the atlas offset. Using a
+    // normalized coordinate at atlas scale loses precision on some GPUs.
+    vec2 size = vec2(textureSize(blockAtlas, 0));
+    ivec2 pixel = ivec2(floor(fract(uv) * round(rect.zw * size)));
+    color = texelFetch(blockAtlas, ivec2(round(rect.xy * size)) + pixel, 0).rgb;
+  }
+  outputColor = linearToOutputTexel(vec4(color, 1.0));
+`;
+
 const fragmentShader = `
 precision highp int;
 uniform sampler2D voxelColors;
@@ -66,22 +85,7 @@ void main() {
   } else {
     color = vec3(float(facePayload & 255u), float((facePayload >> 8u) & 255u), float((facePayload >> 16u) & 255u)) / 255.0;
   }
-  if (blockTextured) {
-    vec3 srgb = mix(color * 12.92, 1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, greaterThan(color, vec3(0.0031308)));
-    uvec3 bin = uvec3(clamp(floor(srgb * vec3(32.0, 64.0, 32.0)), vec3(0.0), vec3(31.0, 63.0, 31.0)));
-    uint key = bin.x + 32u * (bin.y + 64u * bin.z);
-    vec4 rect = texelFetch(blockRects, ivec2(int(key & 255u), int(key >> 8u)), 0);
-    uint axis = faceDirection >> 1u;
-    float sign = (faceDirection & 1u) != 0u ? 1.0 : -1.0;
-    vec2 uv = axis == 0u ? vec2(sign * faceUV.y, faceUV.x)
-      : axis == 1u ? vec2(faceUV.y, sign * faceUV.x) : vec2(sign * faceUV.x, faceUV.y);
-    // Resolve the nearest texel before adding the atlas offset. Using a
-    // normalized coordinate at atlas scale loses precision on some GPUs.
-    vec2 size = vec2(textureSize(blockAtlas, 0));
-    ivec2 pixel = ivec2(floor(fract(uv) * round(rect.zw * size)));
-    color = texelFetch(blockAtlas, ivec2(round(rect.xy * size)) + pixel, 0).rgb;
-  }
-  outputColor = linearToOutputTexel(vec4(color, 1.0));
+  ${blockShading}
 }`;
 
 export function createPackedVoxelMesh(chunk) {

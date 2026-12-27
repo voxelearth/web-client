@@ -24,12 +24,36 @@ new MutationObserver(() => {
 }).observe(cameraIcon, { childList: true });
 
 $('#open-scene').addEventListener('click', () => $('[data-model="single-scene"]').click());
-for (const button of document.querySelectorAll('#scene-nav button')) {
+const fields = $('#scene-fields');
+const sections = [...document.querySelectorAll('#scene-nav button')].map(button => ({
+  button, target: document.getElementById(button.dataset.section),
+}));
+function markSection(current) {
+  for (const { button } of sections) {
+    if (button === current) button.setAttribute('aria-current', 'location');
+    else button.removeAttribute('aria-current');
+  }
+}
+let selectedOffset;
+for (const { button, target } of sections) {
+  button.setAttribute('aria-controls', target.id);
   button.addEventListener('click', () => {
-    const target = document.getElementById(button.dataset.section);
-    target.scrollIntoView({ block: 'start' });
+    fields.scrollTop += target.getBoundingClientRect().top - fields.getBoundingClientRect().top;
+    // In a tall window multiple headings can share the bottom scroll limit.
+    selectedOffset = fields.scrollTop;
+    markSection(button);
   });
 }
+function trackSection() {
+  if (!fields.clientHeight || fields.scrollTop === selectedOffset) return;
+  selectedOffset = undefined;
+  const atEnd = fields.scrollTop > 0 && fields.scrollTop + fields.clientHeight >= fields.scrollHeight - 1;
+  const line = fields.getBoundingClientRect().top + Math.min(80, fields.clientHeight / 4);
+  const current = atEnd ? sections.at(-1) : sections.findLast(({ target }) => target.getBoundingClientRect().top <= line);
+  markSection((current || sections[0]).button);
+}
+fields.addEventListener('scroll', trackSection, { passive: true });
+new ResizeObserver(trackSection).observe(fields);
 for (const item of document.querySelectorAll('[role=button]')) {
   item.addEventListener('keydown', event => {
     if (event.key !== 'Enter' && event.key !== ' ') return;

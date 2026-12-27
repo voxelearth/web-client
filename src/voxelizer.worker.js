@@ -1,3 +1,4 @@
+import { buildVoxelBricks } from './voxel-bricks.js';
 import { SparseHits, UniformHits } from './sparse-hits.js';
 import { SparsePaletteStore } from './sparse-palette-store.js';
 import { createVoxelTextureSampler } from './voxel-texture-sampler.js';
@@ -2388,9 +2389,25 @@ export class WorkerVoxelizer {
       const keepAverages = !packedGrid && (this.needGrid || directInstances);
       const Index = NX * NY * NZ > 0xffffffff ? Float64Array : Uint32Array;
       const indices = packedGrid ? new Index(voxelHits.size) : null;
+      const trace = this.brickView && packedGrid && voxelHits.size >= 300000;
+      const buildView = chunks => {
+        this.progress?.('Indexing full detail', .78);
+        this.brickPages = buildVoxelBricks(this._packedGrid, NX, NY, chunks);
+        return { meshStats: { renderBytes: this.brickPages.reduce((n,p) => n + p.words.byteLength, 0),
+          drawChunkCount: this.brickPages.length } };
+      };
       if (voxelHits instanceof UniformHits) {
         const id = flatMaterialCache[0].paletteId;
         const store = voxelHits.meshStore(NZ, id, indices, this.slice && this.sliceBounds);
+        if (trace) {
+          this._packedGrid = { indices, uniformColor: id };
+          const view = buildView(store);
+          this.filledVoxelCount = store.count;
+          this._packedGrid.indices = indices.subarray(0,store.count);
+          this._rasterResult.voxelHits = { mode: voxelHits.mode };
+          if (!this.slice?.compactUniform) this._packedGrid.colors = new Uint32Array(store.count).fill(id);
+          return view;
+        }
         const result = meshVoxelChunks(store, {
           origin: [bboxMinX, bboxMinY, bboxMinZ],
           voxelSize,
@@ -2422,7 +2439,7 @@ export class WorkerVoxelizer {
         const gy = Math.floor(planeOffset / NX);
         const gx = planeOffset - gy * NX;
         if (slice && (gz < slice.first || gz >= slice.end)) {
-          paletteStore.set(gx, gy, gz, 0xffffffff);
+          if (!trace) paletteStore.set(gx, gy, gz, 0xffffffff);
           return;
         }
         if (triId == null || triId < 0) return;
@@ -2431,7 +2448,7 @@ export class WorkerVoxelizer {
         if (flatInfo) {
           if (packedGrid) { indices[at] = lin; colors[at++] = flatInfo.paletteId; }
           if (keepAverages) colorStore.accumulate(gx, gy, gz, flatInfo.rr, flatInfo.gg, flatInfo.bb, 1);
-          paletteStore.set(gx, gy, gz, flatInfo.paletteId);
+          if (!trace) paletteStore.set(gx, gy, gz, flatInfo.paletteId);
           return;
         }
 
@@ -2439,7 +2456,7 @@ export class WorkerVoxelizer {
         if (fixed) {
           indices[at] = lin;
           colors[at++] = fixed;
-          paletteStore.set(gx, gy, gz, (fixed | 0xff000000) >>> 0);
+          if (!trace) paletteStore.set(gx, gy, gz, (fixed | 0xff000000) >>> 0);
           return;
         }
 
@@ -2538,7 +2555,7 @@ export class WorkerVoxelizer {
             colors[at++] = packed;
             if (fixedSamples && Math.abs(denom) <= 1e-9) fixedSamples[triId] = packed;
           }
-          paletteStore.set(gx, gy, gz, rgba);
+          if (!trace) paletteStore.set(gx, gy, gz, rgba);
           return;
         }
 
@@ -2550,7 +2567,7 @@ export class WorkerVoxelizer {
           const d2 = dr*dr + dg*dg + db*db;
           if (d2 < bestD) { bestD = d2; best = c; }
         }
-        paletteStore.set(gx, gy, gz, best + 1); // store +1 to distinguish 0 = empty
+        if (!trace) paletteStore.set(gx, gy, gz, best + 1); // store +1 to distinguish 0 = empty
       };
 
       if (voxelHits.packedHits) {
@@ -2582,6 +2599,7 @@ export class WorkerVoxelizer {
       if (packedGrid) this._packedGrid = { indices: indices.subarray(0, at), colors: colors.subarray(0, at) };
       else this._colorStore = colorStore;
       this._rasterResult.voxelHits = { mode: voxelHits.mode };
+      if (trace) return buildView();
       return meshVoxelChunks(paletteStore, {
         origin: [this.bbox.min.x, this.bbox.min.y, this.bbox.min.z],
         voxelSize: this.voxelSize,
@@ -2874,6 +2892,7 @@ if (typeof self !== 'undefined') {
 
             const voxelizer = new WorkerVoxelizer();
             voxelizer.slice = event.data.slice;
+            voxelizer.brickView = event.data.brickView && resolution >= 1500 && method === '2.5d-scan';
             if (event.data.progress) {
                 let last = -Infinity, stage;
                 voxelizer.progress = (message, fraction) => {
@@ -2916,7 +2935,9 @@ if (typeof self !== 'undefined') {
                 result.stats.batchMeshMs = nowMs() - started;
                 result.stats.totalMs += result.stats.batchMeshMs;
             }
+            if (voxelizer.brickPages) result.brickPages = voxelizer.brickPages;
             const transferList = [];
+            for (const page of result.brickPages ?? []) transferList.push(page.words.buffer, page.boxes.buffer);
             if (result.voxelGrid?.voxelColors) transferList.push(result.voxelGrid.voxelColors.buffer);
             if (result.voxelGrid?.voxelCounts) transferList.push(result.voxelGrid.voxelCounts.buffer);
             if (result.voxelGrid?.sparse) {

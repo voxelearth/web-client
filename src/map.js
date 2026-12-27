@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import L from './leaflet.js';
+import { findPlaces, wireSceneLocation } from './scene-location.js';
 import { reportSceneProgress, resetSceneProgress } from './scene-progress.js';
 
 import { TilesRenderer } from '3d-tiles-renderer';
@@ -276,6 +277,7 @@ class HUD {
   async syncSingleSceneToGlobalVoxState(forceRebuild = false) {
     const viewer = window.singleSceneViewer;
     const container = viewer?.tilesContainer;
+    this._refreshGlbLabel();
     if (!viewer || !container) return;
 
     // Visibility mirrors global vox toggle
@@ -376,6 +378,7 @@ class HUD {
       this.syncSingleSceneToGlobalVoxState(false);
 
     } else {
+      this._sceneLocation?.close();
       resetSceneProgress();
       clearTimeout(this._rebuildTimer);
       this._rebuildTimer = null;
@@ -413,12 +416,14 @@ class HUD {
     // Create a basic SingleSceneViewer instance for the empty scene
     if (!window.singleSceneViewer) {
       window.singleSceneViewer = new SingleSceneViewer();
+      window.singleSceneViewer.onExportModeChange = this._refreshGlbLabel;
       // Reflect initial debug tiles state if toggle exists
       document.querySelector('#single-scene-debug-tiles')?.dispatchEvent(new Event('change'));
     }
   }
 
   _initializeSingleScene() {
+    this._sceneLocation = wireSceneLocation(coords => this.setLatLon(coords));
     this._initializeSingleSceneControls();
     this._initializeSingleSceneMap();
   }
@@ -586,43 +591,26 @@ class HUD {
     if (fetchBtn) {
       fetchBtn.addEventListener('click', async () => {
         const apiKey = this.getKey();
-        const coordsInput = document.querySelector('#single-scene-coords');
-        // Use the new SSE slider for single scene
         const sseInput = document.querySelector('#single-scene-sse');
-
-        // Get coordinates from single scene panel or fall back to main coords
-        let lat, lon;
-        if (coordsInput && coordsInput.value.trim()) {
-          const coords = coordsInput.value.trim().split(',');
-          lat = parseFloat(coords[0]);
-          lon = parseFloat(coords[1]);
-        } else {
-          [lat, lon] = this.getLatLon();
-        }
-
         // Get SSE from the slider (default 20)
         const sse = sseInput ? parseInt(sseInput.value) || 20 : 20;
 
         // Radius in meters (controls how large an area to fetch)
         const radiusM = radiusSlider ? clampRadiusValue(radiusSlider.value) : 500;
 
-        // If no API key, we'll use the fallback server from config
-
-        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
-          this._logSingleScene('❌ Invalid coordinates. Please select a location on the map.');
-          return;
-        }
-
         try {
-          clearTimeout(this._rebuildTimer);
-          this._rebuildTimer = null;
+          const viewer = window.singleSceneViewer;
           fetchBtn.disabled = true;
           applyComplianceState();
+          const location = await this._sceneLocation.resolve();
+          if (!location || !viewer || viewer.destroyed || viewer !== window.singleSceneViewer) return;
+          const [lat, lon] = location;
+          clearTimeout(this._rebuildTimer);
+          this._rebuildTimer = null;
           fetchBtn.textContent = 'Fetching...';
           this._logSingleScene('Fetching tiles...');
 
           if (!this._singleSceneFetcher) this._singleSceneFetcher = new SingleSceneFetcher();
-          const viewer = window.singleSceneViewer;
           const serverUrl = getActiveServerUrl(apiKey);
           // zoom auto-computed from radius; pass null for zoom and provide radiusM
           const urls = await this._singleSceneFetcher.fetch3DTiles(lat, lon, null, sse, apiKey, this._logSingleScene.bind(this), radiusM, serverUrl);
@@ -699,7 +687,18 @@ class HUD {
     const checks = [...document.querySelectorAll('[data-single-scene-compliance]')];
     const inputs = [resInput, resFine, rotSlider, rotValue, ...resPills, exportFmt, glbZip];
     let exporting = false;
+    this._refreshGlbLabel = () => {
+      if (exporting) return;
+      // Mirror exportGlb's actual source, including asynchronous texture changes.
+      const viewer = window.singleSceneViewer;
+      const mesh = viewer?.voxelMeshes[0];
+      const voxels = viewer?.tilesContainer ? mesh?.visible && viewer.voxelizer?._voxelGrid : state.vox;
+      const textured = mesh ? mesh.userData.__mcApplied : state.mc;
+      const source = !voxels ? 'original tiles' : textured ? 'Minecraft blocks' : 'colored voxels';
+      exportGlbBtn.textContent = `Export ${source} as GLB`;
+    };
     const applyComplianceState = this._refreshExports = () => {
+      this._refreshGlbLabel();
       const busy = exporting || fetchBtn.disabled || this._building || this._rebuildTimer;
       const ready = !busy && checks.every(cb => cb.checked);
       exportBtn.disabled = exportGlbBtn.disabled = !ready;
@@ -753,33 +752,27 @@ class HUD {
     if (!mapContainer || typeof L === 'undefined') return;
     try {
       const [lat, lon] = this.getLatLon();
-      const map = L.map('single-scene-map').setView([lat || 40.6891, lon || -74.0446], 13);
+      this._sceneLocation.sync(lat, lon);
+      const map = L.map('single-scene-map', { inertia: false }).setView([lat, lon], 13);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         attribution: '© OpenStreetMap contributors'
       }).addTo(map);
 
-      let marker = L.marker([lat || 40.6891, lon || -74.0446]).addTo(map);
-      map.whenReady(() => this._scheduleMiniMapInvalidate());
+      const marker = L.marker([lat, lon]).addTo(map);
 
-      map.on('click', (e) => {
-        const { lat, lng } = e.latlng;
-        marker.setLatLng([lat, lng]);
-        // Persist into the shared coords so the Fetch button uses these.
+      // Leaflet also emits moveend during resize, zoom and setView. Only
+      // explicit pointer selections should replace the typed location.
+      const pick = point => {
+        const { lat, lng } = point.wrap();
         this.setLatLon([lat, lng]);
-      });
-
-      // When the mini-map view changes (pan/zoom), update marker + coords
-      map.on('moveend', () => {
-        const c = map.getCenter();
-        marker.setLatLng([c.lat, c.lng]);
-        this.setLatLon([c.lat, c.lng]);
-        const coordsInput = document.querySelector('#single-scene-coords');
-        if (coordsInput) coordsInput.value = `${c.lat.toFixed(6)},${c.lng.toFixed(6)}`;
-      });
+      };
+      map.on('click', e => pick(e.latlng));
+      map.on('dragend', () => pick(map.getCenter()));
 
       // Save handles for later sync
       this._singleMap = map;
       this._singleMapMarker = marker;
+      this._scheduleMiniMapInvalidate();
       // Observers for size/visibility changes
       this._installMiniMapObservers(map, document.querySelector('#single-scene-panel'), mapContainer);
     } catch (error) {
@@ -828,12 +821,9 @@ class HUD {
 
   // Sync mini-map + single scene coords input with current position
   _syncSingleSceneMiniMap(lat, lon) {
-    if (this._singleMap) {
-      this._singleMap.setView([lat, lon]);
-      this._singleMapMarker?.setLatLng([lat, lon]);
-    }
-    const coordsInput = document.querySelector('#single-scene-coords');
-    if (coordsInput) coordsInput.value = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+    this._sceneLocation?.sync(lat, lon);
+    this._singleMap?.setView([lat, lon], this._singleMap.getZoom(), { animate: false });
+    this._singleMapMarker?.setLatLng([lat, lon]);
   }
 
   _logSingleScene(message, fraction) {
@@ -854,6 +844,7 @@ class HUD {
       if (vox && ch === vox) ch.visible = !!showVoxels;
       else ch.visible = (!showVoxels || !vox) && (showVoxels || i <= lastTile);
     });
+    this._refreshGlbLabel();
   }
 
   async _rebuildSingleSceneVoxels(resolution) {
@@ -928,7 +919,7 @@ class HUD {
     // Only the first build needs a loading preview. During a rebuild
     // leave the previous full-resolution mesh on screen.
     const common = { model: source, renderer: viewer.renderer, scene: viewer.scene,
-      renderMode: 'packed', preRotateYDeg: rotDeg };
+      renderMode: 'packed', brickView: viewer.renderer.capabilities.maxTextureSize >= 4096, preRotateYDeg: rotDeg };
     const controllers = [];
     let preview, canceled = false;
     const cancel = () => {
@@ -1118,7 +1109,7 @@ class HUD {
   log() { }
   setLatLon([lat, lon]) {
     if (this.coordsEl) {
-      this.coordsEl.value = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+      this.coordsEl.value = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       localStorage.setItem('coords', this.coordsEl.value);
     }
     // Reflect into Single Scene mini-map & input
@@ -1357,8 +1348,12 @@ class HUD {
       for (const it of items) {
         const el = document.createElement('button');
         el.className = 'w-full text-left px-3 py-2 hover:bg-white/5 text-sm break-words';
-        el.innerHTML = `<div class="font-medium truncate pr-2">${it.name}</div>
-                        <div class="text-xs opacity-70 truncate pr-2">${it.addr}</div>`;
+        const title = document.createElement('div'), subtitle = document.createElement('div');
+        title.className = 'font-medium truncate pr-2';
+        title.textContent = it.name;
+        subtitle.className = 'text-xs opacity-70 truncate pr-2';
+        subtitle.textContent = it.addr;
+        el.append(title, subtitle);
         el.onclick = () => {
           // Update the search input field with the selected location name
           if (this.search) {
@@ -1373,35 +1368,9 @@ class HUD {
       if (autoGo) list.firstElementChild?.click();
     };
 
-    // 1) Open-Meteo (free)
     try {
-      const r = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`);
-      if (r.ok) {
-        const j = await r.json();
-        if (j?.results?.length) {
-          return render(j.results.map(f => ({
-            name: f.name, addr: [f.admin1, f.country].filter(Boolean).join(', '),
-            lat: f.latitude, lon: f.longitude
-          })));
-        }
-      }
-    } catch { }
-
-    // 2) OSM Nominatim (fallback)
-    try {
-      const r2 = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=6&addressdetails=1`);
-      if (r2.ok) {
-        const j2 = await r2.json();
-        return render(j2.map(f => ({
-          name: f.display_name.split(',')[0],
-          addr: f.display_name,
-          lat: parseFloat(f.lat),
-          lon: parseFloat(f.lon)
-        })));
-      }
-    } catch { }
-
-    render([]);
+      render(await findPlaces(q, autoGo));
+    } catch { render([]); }
   }
 
   _showResults(on) {
