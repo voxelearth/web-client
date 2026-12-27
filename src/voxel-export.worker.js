@@ -1,10 +1,11 @@
 import { setExportBlockPalette, buildBlockGrid, writeMcfunction, writeSpongeSchem, writeMCEditSchematic } from './assignToBlocksForGLB.js';
-import { writeStructureGrid } from './structure-export.js';
+import { writeStructureGrid, writeMcfunctionZip } from './structure-export.js';
 import { writeVoxelGlb } from './voxel-glb.js';
 
 const writers = new Map([
   ['nbt', writeStructureGrid], ['schem', writeSpongeSchem],
   ['schematic', writeMCEditSchematic], ['mcfunction', writeMcfunction],
+  ['mcfunction-zip', writeMcfunctionZip],
 ]);
 let grid, blocks;
 self.onmessage = async ({ data }) => {
@@ -32,7 +33,7 @@ self.onmessage = async ({ data }) => {
       blocks = buildBlockGrid(grid, { onProgress: match });
     }
     const encode = (message, f) => report(message, split + f * (1 - split));
-    const label = glb ? 'Building GLB' : `Writing .${format}`;
+    const label = format === 'mcfunction-zip' ? 'Compressing commands' : glb ? 'Building GLB' : `Writing .${format}`;
     encode(label, 0);
     const result = glb
       ? await writeVoxelGlb(grid, color ? null : blocks, matrix, encode)

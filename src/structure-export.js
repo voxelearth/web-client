@@ -10,8 +10,8 @@ export function volume({ size: { x, y, z }, data, indices }) {
 
 // Feed one bounded batch at a time into gzip. A Blob can travel back from
 // the worker without another contiguous ArrayBuffer for the whole file.
-export async function collect(chunks, { asBlob, onProgress }, gzip = true) {
-  let stream = new ReadableStream({
+function chunkStream(chunks) {
+  return new ReadableStream({
     pull(controller) {
       const next = chunks.next();
       if (next.done) controller.close();
@@ -19,6 +19,10 @@ export async function collect(chunks, { asBlob, onProgress }, gzip = true) {
     },
     cancel() { chunks.return(); }
   });
+}
+
+export async function collect(chunks, { asBlob, onProgress }, gzip = true) {
+  let stream = chunkStream(chunks);
   if (gzip) {
     if (typeof CompressionStream === 'function') stream = stream.pipeThrough(new CompressionStream('gzip'));
     else {
@@ -178,4 +182,18 @@ function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0
 export function writeMcfunction(grid, options = {}) {
   volume(grid);
   return collect(commandBytes(grid, options), options, false);
+}
+
+// Compress commands as they are generated. Avoid creating the full raw
+// download first, which can exhaust a browser's temporary storage.
+export async function writeMcfunctionZip(grid, options = {}) {
+  volume(grid);
+  const { BlobWriter, ZipWriter } = await import('@zip.js/zip.js');
+  const zip = new ZipWriter(new BlobWriter('application/zip'), {
+    zip64: true, level: 1, useWebWorkers: false
+  });
+  await zip.add('structure.mcfunction', chunkStream(commandBytes(grid, options)));
+  const file = await zip.close();
+  options.onProgress?.(1);
+  return options.asBlob ? file : new Uint8Array(await file.arrayBuffer());
 }

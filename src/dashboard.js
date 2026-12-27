@@ -48,7 +48,8 @@ function updateFormatHelp() {
     nbt: 'For Java Edition structure blocks.',
     schem: 'Sponge v2 schematic for WorldEdit.',
     schematic: 'Legacy block IDs for MCEdit.',
-    mcfunction: 'Places blocks relative to the command position.',
+    mcfunction: 'Places blocks relative to the command position. Choose ZIP for large scenes.',
+    'mcfunction-zip': 'Smaller download. Extract structure.mcfunction before use.',
   }[format.value] || '';
 }
 format.addEventListener('change', updateFormatHelp);

@@ -726,7 +726,7 @@ class HUD {
         } else {
           const fmt = exportFmt.value;
           const file = await viewer.exportSession.run(grid, fmt, progress, undefined, true);
-          const name = `structure.${fmt}${file.type === 'application/zip' ? '.zip' : ''}`;
+          const name = `structure.${fmt === 'mcfunction-zip' ? 'mcfunction' : fmt}${file.type === 'application/zip' ? '.zip' : ''}`;
           downloadExport(file, name);
           progress(`Exported ${name}`);
         }

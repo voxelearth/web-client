@@ -138,7 +138,7 @@ try {
   });
   await page.check('#single-scene-confirm-no-photoreal');
   await page.check('#single-scene-confirm-rights');
-  for (const type of ['nbt','schem','schematic','mcfunction','colored','textured','original']) {
+  for (const type of ['nbt','schem','schematic','mcfunction','mcfunction-zip','colored','textured','original']) {
     if (process.env.VOXEL_FORMATS && !process.env.VOXEL_FORMATS.split(',').includes(type)) continue;
     const glb = ['colored','textured','original'].includes(type);
     if (!glb) await page.selectOption('#single-scene-export-format',type);
@@ -163,6 +163,7 @@ try {
     const handle = await open(file,'r');
     const header = Buffer.alloc(12);
     try { await handle.read(header,0,12,0); } finally { await handle.close(); }
+    if (type === 'mcfunction-zip') assert.equal(download.suggestedFilename(), 'structure.mcfunction.zip');
     if (archive) assert.equal(header.readUInt32LE(0),0x04034b50);
     else if (glb) {
       assert.equal(header.toString('ascii',0,4),'glTF');
