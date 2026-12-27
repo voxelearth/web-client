@@ -22,7 +22,8 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes,
   // Keep ordinary downloads as single GLBs. For very large captures use
   // smaller independently loadable parts before hitting browser Blob limits.
   const samples = blocks?.data.length ?? grid.sparse?.indices.length ?? 0;
-  pageBytes ??= samples > 40_000_000 ? 128 * 1024 ** 2 : 1152 * 1024 ** 2;
+  const smallPage = 64 * 1024 ** 2;
+  pageBytes ??= samples > 40_000_000 ? smallPage : 1152 * 1024 ** 2;
   const pages = [[]];
   let pageSize = 0;
   const stride = blocks ? 5 : 4;
@@ -109,7 +110,7 @@ export async function writeVoxelGlb(grid, blocks, matrix, onProgress, pageBytes,
   async function drain(fraction) {
     // A stored ZIP would retain the size problem of the raw GLB. Compress
     // multipart downloads even when the single-file option was left raw.
-    archive ??= await createGlbArchive(true);
+    archive ??= await createGlbArchive(true, pageBytes <= smallPage);
     while (pages.length > 1) {
       const page = pages.shift();
       onProgress?.('Compressing GLB parts…', .08 + fraction * .9);

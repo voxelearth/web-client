@@ -9,9 +9,11 @@ async function sendGrid(worker, payload, isCurrent) {
     worker.postMessage(payload);
     return;
   }
-  const copy = {};
+  // Uniform terrain needs just one color for block matching.
+  const single = sparse.uniformColor != null && payload.format !== 'glb-color';
+  const copy = { colors: null };
   let deadline = performance.now() + 5;
-  for (const name of ['indices', 'colors']) {
+  for (const name of single ? ['indices'] : ['indices', 'colors']) {
     const source = sparse[name];
     const dest = copy[name] = new source.constructor(source.length);
     for (let i = 0; i < source.length; i += 524288) {
@@ -25,7 +27,7 @@ async function sendGrid(worker, payload, isCurrent) {
     }
   }
   payload.grid = { ...payload.grid, sparse: { ...sparse, ...copy } };
-  worker.postMessage(payload, [copy.indices.buffer, copy.colors.buffer]);
+  worker.postMessage(payload, Object.values(copy).filter(Boolean).map(a => a.buffer));
 }
 
 export class VoxelExportSession {
@@ -47,7 +49,9 @@ export class VoxelExportSession {
         payload.bias = getMinecraftBrightnessBias();
       }
     }
-    if (this.grid !== grid) payload.grid = grid;
+    // A worker may have cropped its private indices in place. Refresh the
+    // source for raw color or a palette change, reuse blocks otherwise.
+    if (this.grid !== grid || (this.blocksOnly && (format === 'glb-color' || payload.palette))) payload.grid = grid;
     this.worker ??= new Worker(new URL('./voxel-export.worker.js', import.meta.url), { type: 'module' });
     const blob = await new Promise((resolve, reject) => {
       this.pending = reject;
@@ -56,6 +60,7 @@ export class VoxelExportSession {
         this.pending = null;
         if (data.status === 'error') { this.dispose(); reject(new Error(data.message)); return; }
         this.grid = grid;
+        this.blocksOnly = data.blocksOnly;
         this.paletteKey = paletteKey;
         // Recycle the worker after a GiB of output. Chromium can otherwise
         // exhaust its Blob storage on the next large export even after the
@@ -83,6 +88,7 @@ export class VoxelExportSession {
     this.pending?.(new Error(message));
     this.pending = null;
     this.grid = null;
+    this.blocksOnly = false;
     this.paletteKey = null;
   }
 }

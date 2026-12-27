@@ -93,6 +93,16 @@ const huge = buildBlockGrid({ gridSize: { x: 50000, y: 1, z: 100000 },
   sparse: { indices: Float64Array.of(0, 4999999999), colors: Uint32Array.of(0, 0) } });
 assert.equal(huge.indices[1], 4999999999);
 assert.deepEqual(decode(await writeStructureGrid(huge)).blocks[1].pos, [49999, 0, 99999]);
+// Only the export worker may consume its private, uncropped indices.
+const source = { gridSize: { x: 50002, y: 1, z: 100002 },
+  sparse: { indices: Float64Array.of(50003, 50002 * 100000 + 50000), colors: Uint32Array.of(0, 0) } };
+const expectedCrop = buildBlockGrid(source);
+assert.equal(source.sparse.indices[0], 50003);
+const owned = { indices: source.sparse.indices.slice(), uniformColor: 0 };
+const reused = buildBlockGrid({ ...source, sparse: owned }, { reuseIndices: true });
+assert.equal(reused.indices, owned.indices);
+assert.deepEqual(reused, expectedCrop);
+assert.equal(reused.indices[1], 4999999999);
 const archive = await writeSpongeSchem(huge, { asBlob: true });
 assert.equal(archive.type, 'application/zip');
 const zip = new ZipReader(new BlobReader(archive), { useWebWorkers: false });

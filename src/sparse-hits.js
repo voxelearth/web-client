@@ -103,8 +103,8 @@ export class SparseHits {
 
 // If every triangle produces the same packed color, the identity and distance
 // of the winning triangle are irrelevant. Allocate one bit per cell only in
-// occupied 32³ chunks. Iterating set bits in chunk order keeps the subsequent
-// palette writes local and avoids decoding a 64-bit address for every hit.
+// occupied 32³ chunks, plus edge masks. Iterating set bits in chunk order
+// avoids decoding a 64-bit address for every hit.
 export class UniformHits {
   mode = 'sparse';
   chunks = new Map();
@@ -113,6 +113,7 @@ export class UniformHits {
   last = null;
 
   constructor(nx, ny) {
+    this.nx = nx; this.ny = ny;
     this.sx = Math.ceil(nx / 32);
     this.sy = Math.ceil(ny / 32);
   }
@@ -128,7 +129,9 @@ export class UniformHits {
     if (key !== this.lastKey) {
       rows = this.chunks.get(key);
       if (!rows) {
-        rows = new Uint32Array(1024);
+        // 32×32 occupancy rows plus four X/Y edge slabs. Z edges
+        // already occupy the first/last 32 words of the occupancy map.
+        rows = new Uint32Array(1024 + 4 * 32);
         this.chunks.set(key, rows);
       }
       this.lastKey = key;
@@ -138,25 +141,67 @@ export class UniformHits {
     const bit = 1 << (x & 31);
     if (rows[row] & bit) return;
     rows[row] |= bit;
+    if ((x & 31) === 0) rows[1024 + (z & 31)] |= 1 << (y & 31);
+    if ((x & 31) === 31) rows[1056 + (z & 31)] |= 1 << (y & 31);
+    if ((y & 31) === 0) rows[1088 + (x & 31)] |= 1 << (z & 31);
+    if ((y & 31) === 31) rows[1120 + (x & 31)] |= 1 << (z & 31);
     this.size++;
   }
 
-  drain(visit) {
-    for (const [key, rows] of this.chunks) {
-      const bx = (key % this.sx) * 32;
-      const by = (Math.floor(key / this.sx) % this.sy) * 32;
-      const bz = Math.floor(key / (this.sx * this.sy)) * 32;
-      for (let row = 0; row < rows.length; row++) {
-        let bits = rows[row];
-        while (bits) {
-          visit(bx + 31 - Math.clz32(bits & -bits), by + (row & 31), bz + (row >>> 5));
-          bits &= bits - 1;
+  // Drive the packed mesher directly from occupancy. A single scratch array
+  // supplies the uniform color. Write export indices in the same pass, without
+  // a second sparse palette or a second hash lookup per occupied cell.
+  meshStore(nz, color, indices, sliceBounds) {
+    const { chunks, sx, sy } = this;
+    const nx = this.nx, ny = this.ny;
+    const plane = sx * sy;
+    let scratch;
+    return {
+      indexer: { nx, ny, nz, chunkSize: 32 },
+      sliceBounds,
+      count: 0,
+      chunks: {
+        size: chunks.size,
+        *values() {
+          for (const [key, mask] of chunks) {
+            const cx = key % sx, cy = Math.floor(key / sx) % sy, cz = Math.floor(key / plane);
+            yield { key, mask, cx, cy, cz };
+          }
         }
+      },
+      loadRows({ key, mask, cx, cy, cz }, [rx, ry, rz], data) {
+        if (scratch !== data) scratch = data.fill(color);
+        rx.fill(0); ry.fill(0); rz.fill(0);
+        const base = 32 * (cx + nx * (cy + ny * cz));
+        let at = this.count;
+        for (let row = 0; row < 1024; row++) {
+          let bits = mask[row];
+          if (!bits) continue;
+          const y = row & 31, z = row >>> 5;
+          const offset = base + nx * (y + ny * z);
+          rz[32 + row] = bits;
+          while (bits) {
+            const x = 31 - Math.clz32(bits & -bits);
+            bits &= bits - 1;
+            rx[(x + 1) * 32 + z] |= 1 << y;
+            ry[(y + 1) * 32 + x] |= 1 << z;
+            indices[at++] = offset + x;
+          }
+        }
+        this.count = at;
+        // Facing planes from the six neighbors, including section halos.
+        if (cx) copyEdge(rx, 0, chunks.get(key - 1), 1056);
+        if (cx + 1 < sx) copyEdge(rx, 1056, chunks.get(key + 1), 1024);
+        if (cy) copyEdge(ry, 0, chunks.get(key - sx), 1120);
+        if (cy + 1 < sy) copyEdge(ry, 1056, chunks.get(key + sx), 1088);
+        copyEdge(rz, 0, chunks.get(key - plane), 992);
+        copyEdge(rz, 1056, chunks.get(key + plane), 0);
+        return data;
       }
-      this.chunks.delete(key);
-    }
-    this.lastKey = -1;
-    this.last = null;
-    this.size = 0;
+    };
   }
+}
+
+function copyEdge(target, offset, mask, start) {
+  if (mask) target.set(mask.subarray(start, start + 32), offset);
 }

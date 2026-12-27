@@ -2388,6 +2388,23 @@ export class WorkerVoxelizer {
       const keepAverages = !packedGrid && (this.needGrid || directInstances);
       const Index = NX * NY * NZ > 0xffffffff ? Float64Array : Uint32Array;
       const indices = packedGrid ? new Index(voxelHits.size) : null;
+      if (voxelHits instanceof UniformHits) {
+        const id = flatMaterialCache[0].paletteId;
+        const store = voxelHits.meshStore(NZ, id, indices, this.slice && this.sliceBounds);
+        const result = meshVoxelChunks(store, {
+          origin: [bboxMinX, bboxMinY, bboxMinZ],
+          voxelSize,
+          packed: true,
+          onChunk: this.progress ? (i, n) => this.progress('Meshing terrain', .4 + .58 * i / n) : null,
+        });
+        this.filledVoxelCount = store.count;
+        this._packedGrid = { indices: indices.subarray(0, store.count) };
+        // The multi-worker collector fills the final color column only once.
+        if (this.slice?.compactUniform) this._packedGrid.uniformColor = id;
+        else this._packedGrid.colors = new Uint32Array(store.count).fill(id);
+        this._rasterResult.voxelHits = { mode: voxelHits.mode };
+        return result;
+      }
       const colors = packedGrid ? new Uint32Array(voxelHits.size) : null;
       // Small projected triangles use a fixed barycentric sample below.
       // All hits of such a triangle share the same color, even at large
@@ -2536,16 +2553,7 @@ export class WorkerVoxelizer {
         paletteStore.set(gx, gy, gz, best + 1); // store +1 to distinguish 0 = empty
       };
 
-      if (voxelHits instanceof UniformHits) {
-        const id = flatMaterialCache[0].paletteId;
-        voxelHits.drain((x, y, z) => {
-          paletteStore.set(x, y, z, id);
-          if (slice && (z < slice.first || z >= slice.end)) return;
-          indices[at] = x + NX * (y + NY * z);
-          colors[at++] = id;
-          if (!(at & 65535)) this.progress?.('Sampling voxel colors', .4 + .32 * at / voxelHits.size);
-        });
-      } else if (voxelHits.packedHits) {
+      if (voxelHits.packedHits) {
         const hits = voxelHits.packedHits;
         for (let i = 0; i < hits.length; i += 2) processVoxelHit(hits[i], hits[i + 1]);
       } else if (voxelHits.mode === 'dense') {
@@ -2911,7 +2919,11 @@ if (typeof self !== 'undefined') {
             const transferList = [];
             if (result.voxelGrid?.voxelColors) transferList.push(result.voxelGrid.voxelColors.buffer);
             if (result.voxelGrid?.voxelCounts) transferList.push(result.voxelGrid.voxelCounts.buffer);
-            if (result.voxelGrid?.sparse) transferList.push(result.voxelGrid.sparse.indices.buffer, result.voxelGrid.sparse.colors.buffer);
+            if (result.voxelGrid?.sparse) {
+                const { indices, colors } = result.voxelGrid.sparse;
+                transferList.push(indices.buffer);
+                if (colors) transferList.push(colors.buffer);
+            }
             if (result.voxelGrid?.chunked?.chunks) {
                 for (const chunk of result.voxelGrid.chunked.chunks) {
                     if (chunk.colors) transferList.push(chunk.colors.buffer);

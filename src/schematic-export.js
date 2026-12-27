@@ -173,18 +173,20 @@ async function encode(grid, options, legacy, ids, byteCount, palette) {
 function* splitGrid({ size, indices, data, palette }) {
   const tiles = new Map();
   const next = new Int32Array(data.length);
-  const stride = size.x * size.y;
+  let previousKey = -1, previousTile;
   const across = Math.ceil(size.x / 512), up = Math.ceil(size.y / 512);
   for (let j = 0; j < data.length; j++) {
     if (data[j] < 0) continue;
     const i = indices ? indices[j] : j;
-    const x = i % size.x, y = Math.floor(i / size.x) % size.y, z = Math.floor(i / stride);
+    const row = Math.floor(i / size.x), z = Math.floor(row / size.y);
+    const x = i - row * size.x, y = row - z * size.y;
     const key = (x >> 9) + across * ((y >> 9) + up * (z >> 9));
-    let t = tiles.get(key);
+    let t = key === previousKey ? previousTile : tiles.get(key);
     if (!t) {
       t = { x, y, z, maxX: x, maxY: y, maxZ: z, first: -1, count: 0 };
       tiles.set(key, t);
     }
+    previousKey = key; previousTile = t;
     t.x = Math.min(x, t.x); t.y = Math.min(y, t.y); t.z = Math.min(z, t.z);
     t.maxX = Math.max(x, t.maxX); t.maxY = Math.max(y, t.maxY); t.maxZ = Math.max(z, t.maxZ);
     next[j] = t.first;
@@ -197,7 +199,8 @@ function* splitGrid({ size, indices, data, palette }) {
     let k = 0;
     for (let j = t.first; j >= 0; j = next[j]) {
       const i = indices ? indices[j] : j;
-      const x = i % size.x, y = Math.floor(i / size.x) % size.y, z = Math.floor(i / stride);
+      const row = Math.floor(i / size.x), z = Math.floor(row / size.y);
+      const x = i - row * size.x, y = row - z * size.y;
       local[k] = x - t.x + dims.x * (y - t.y + dims.y * (z - t.z));
       states[k++] = data[j];
     }

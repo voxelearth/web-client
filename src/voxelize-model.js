@@ -725,7 +725,7 @@ async function voxelizeSlices(options, count) {
     const source = serializeModel(options.model, { preRotateYDeg: options.preRotateYDeg });
     await Promise.all(Array.from({ length: count }, async (_, index) => {
       const result = await voxelizeModelWithWorker({
-        ...options, slice: { index, count },
+        ...options, slice: { index, count, compactUniform: true },
         serializedModel: index === count - 1 ? source : cloneSerializedModel(source),
         onStart: controller => cancelled ? controller.terminate() : controllers.push(controller),
         onProgress: (_, fraction) => {
@@ -745,16 +745,22 @@ async function voxelizeSlices(options, count) {
     // A single populated section already owns the complete sparse grid.
     if (total !== result.voxelCount) {
       const merged = {};
+      const color = result._voxelGrid.sparse.uniformColor;
+      if (color != null && parts.every(p => !p.voxelCount || p._voxelGrid.sparse.uniformColor === color)) {
+        merged.uniformColor = color;
+      }
       let deadline = nowMs() + 6;
       for (const name of ['indices', 'colors']) {
-        const Column = result._voxelGrid.sparse[name].constructor;
+        const Column = name === 'colors' ? Uint32Array : result._voxelGrid.sparse.indices.constructor;
         const column = merged[name] = new Column(total);
         let offset = 0;
         for (const part of parts) {
           if (!part.voxelCount) continue;
           const values = part._voxelGrid.sparse[name];
           for (let i = 0; i < part.voxelCount; i += 524288) {
-            column.set(values.subarray(i, i + 524288), offset + i);
+            if (!values && name === 'colors' && part._voxelGrid.sparse.uniformColor != null) {
+              column.fill(part._voxelGrid.sparse.uniformColor, offset + i, offset + Math.min(i + 524288, part.voxelCount));
+            } else column.set(values.subarray(i, i + 524288), offset + i);
             if (nowMs() > deadline) {
               await nextFrame();
               if (cancelled) throw new Error('Voxelization cancelled');
@@ -764,10 +770,13 @@ async function voxelizeSlices(options, count) {
           offset += part.voxelCount;
           part._voxelGrid.sparse[name] = null;
           // These buffers belong solely to this private worker result.
-          values.buffer.transfer?.(0);
+          values?.buffer.transfer?.(0);
         }
       }
       result._voxelGrid.sparse = merged;
+    } else if (result._voxelGrid.sparse.uniformColor != null) {
+      const { indices, uniformColor } = result._voxelGrid.sparse;
+      result._voxelGrid.sparse = { indices, uniformColor, colors: new Uint32Array(total).fill(uniformColor) };
     }
     const mesh = {};
     for (const part of parts) {

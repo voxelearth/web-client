@@ -1164,7 +1164,7 @@ export function restoreVoxelOriginalMaterial(voxelMesh) {
 // ── EXPORT HELPERS ─────────────────────────────────────────────
 // Build a compact block grid (palette + indexed 3D array) from a voxelGrid.
 // Uses the same KD mapping as MC material assignment to ensure WYSIWYG.
-export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress } = {}) {
+export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress, reuseIndices = false } = {}) {
   if (!voxelGrid) throw new Error('buildBlockGrid: voxelGrid required');
   // Two sparse passes avoid retaining both an intermediate block-index volume
   // and a second cropped dense volume at the same time.
@@ -1206,7 +1206,7 @@ export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress } = 
   const sparse = total > 65536 && count * (Index.BYTES_PER_ELEMENT + State.BYTES_PER_ELEMENT) < total * State.BYTES_PER_ELEMENT;
   // A full-bounds preview already has immutable indices in the export frame.
   const sameFrame = packed && SX === nx && SY === ny && SZ === nz;
-  const indices = sparse ? (sameFrame ? packed.indices : new Index(count)) : null;
+  const indices = sparse ? (sameFrame || (packed && reuseIndices) ? packed.indices : new Index(count)) : null;
   const data = new State(sparse ? count : total);
   if (!sparse) data.fill(-1);
   // Cache the final palette position so each repeated color costs one lookup.
@@ -1229,7 +1229,7 @@ export function buildBlockGrid(voxelGrid, { maxCells = Infinity, onProgress } = 
     const lo = Uint8Array.from(lut, c => Math.min(31, c * 32));
     const mid = Uint8Array.from(lut, c => Math.min(63, c * 64));
     for (let j = 0; j < count; j++) {
-      const c = packed.colors[j], r = c & 255, g = (c >>> 8) & 255, b = (c >>> 16) & 255;
+      const c = packed.uniformColor ?? packed.colors[j], r = c & 255, g = (c >>> 8) & 255, b = (c >>> 16) & 255;
       const key = lo[r] | (mid[g] << 5) | (lo[b] << 11);
       const p = cache[key] >= 0 ? cache[key] : match(key, lut[r], lut[g], lut[b]);
       const i = packed.indices[j];

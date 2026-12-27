@@ -174,9 +174,11 @@ model and saves a download. `npm run test:progress` checks the responsive UI.
 
 ## Remaining limits
 
-The worker retains one grid copy for repeated exports. Browser storage, memory,
+Large Minecraft exports crop the worker’s private indices in place and
+retain only the matched blocks. Changing palette or exporting raw colors
+refreshes the worker from the untouched preview. Browser storage, memory,
 and downstream import limits still apply. Voxel GLB downloads automatically switch to compressed ZIP64 parts when
-the vertex data exceeds 1,152 MiB, or 128 MiB for grids over 40 million samples.
+the vertex data exceeds 1,152 MiB, or 64 MiB for grids over 40 million samples.
 Load all parts at their stored transforms. Original imagery uses Three.js on the main thread and batches visible
 tiles at an estimated 512 MiB of decoded data. One unusually large source
 tile can exceed browser memory. Split GLBs share the same coordinate system.

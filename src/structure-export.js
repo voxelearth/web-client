@@ -144,7 +144,7 @@ export function generateMcfunction(grid, origin) {
 
 // Browser downloads write cached UTF-8 fragments straight into bounded
 // buffers. Avoid millions of temporary JS strings and a second UTF-8 pass.
-function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0, z: 0 }, onProgress, denseOffset = 0 }) {
+function commandTable({ size, data, palette }, origin = { x: 0, y: 0, z: 0 }) {
   const enc = new TextEncoder();
   const names = palette.map(name => enc.encode(' minecraft:' + name));
   const axis = (n, base, prefix) => Array.from({ length: Math.min(n, 65536, data.length) },
@@ -152,6 +152,12 @@ function* commandBytes({ size, data, indices, palette }, { origin = { x: 0, y: 0
   const xs = axis(size.x, origin.x, 'setblock ~');
   const ys = axis(size.y, origin.y, ' ~');
   const zs = axis(size.z, origin.z, ' ~');
+  return { enc, names, xs, ys, zs, origin };
+}
+
+function* commandBytes(grid, { origin: base, onProgress, denseOffset = 0 }, table = commandTable(grid, base)) {
+  const { size, data, indices } = grid;
+  const { enc, names, xs, ys, zs, origin } = table;
   const capacity = Math.min(1 << 20, Math.max(4096, data.length * 64));
   let out = new Uint8Array(capacity), pos = 0, first = true;
   for (let j = 0; j < data.length; j++) {
@@ -198,6 +204,8 @@ export async function writeMcfunctionZip(grid, options = {}) {
   const limit = options.commandsPerPart ?? (length > MAX_COMMANDS ? 4000000 : Math.max(length, 1));
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid command batch size');
   const count = Math.max(1, Math.ceil(length / limit));
+  // Reuse the coordinate and material bytes across every part.
+  const table = commandTable(grid, options.origin);
   // Bound parallel compression to two members. Preserve insertion order.
   for (let i = 0; i < count; i += 2) {
     const progress = [0, 0], jobs = [];
@@ -210,7 +218,7 @@ export async function writeMcfunctionZip(grid, options = {}) {
       const chunks = commandBytes(part, { origin: options.origin, denseOffset: start, onProgress(f) {
         progress[k] = f;
         options.onProgress?.((i + progress[0] + progress[1]) / count);
-      } });
+      } }, table);
       jobs.push(zip.add(name, chunkStream(chunks), { bufferedWrite: count > 1 }));
     }
     await Promise.all(jobs);

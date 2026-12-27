@@ -217,23 +217,39 @@ export class SingleSceneViewer {
 		// make sure children have the final matrixWorld after rotation+scale
 		tilesContainer.updateMatrixWorld(true);
 		
-		controls.update();
-				// Save the tiles we added to remove them next time we add new tiles
-				this.tilesContainer = tilesContainer;
-				this.gltfArray = gltfArray;
+		this.tilesContainer = tilesContainer;
+		this.gltfArray = gltfArray;
 
-				// Refresh debug helpers according to current toggle
-				if (this._debugTilesOn) this._ensureDebugHelpers();
-				else                    this._clearDebugHelpers();
+		// Share one normalized bounds pass between camera fit and density.
+		// Borrow the original roots without reparenting them. This read-only
+		// traversal excludes any previews added to tilesContainer later.
+		const source = new THREE.Group();
+		source.matrix.copy(tilesContainer.matrixWorld);
+		source.matrixAutoUpdate = false;
+		source.children = tilesContainer.children.slice();
+		const containerBox = new THREE.Box3();
+		const tileBox = new THREE.Box3();
+		const lengths = [];
+		for (const child of source.children) {
+			tileBox.setFromObject(child);
+			containerBox.union(tileBox);
+			const length = tileBox.getSize(sizeVec).length();
+			if (length > 0 && Number.isFinite(length)) lengths.push(length);
+		}
+		lengths.sort((a,b) => a-b);
+		containerBox.getSize(sizeVec);
+		const maxDim = Math.max(sizeVec.x, sizeVec.y, sizeVec.z, 1);
+		const tileDiag = lengths[Math.floor(lengths.length / 2)] || maxDim;
+		this._sourceInfo = { source, containerBox, maxDim, tileDiag };
 
-				// Frame the camera on the stitched model so it’s visible immediately
-				this._frame(tilesContainer);
-				this.render();
+		if (this._debugTilesOn) this._ensureDebugHelpers();
+		else this._clearDebugHelpers();
+		this._frame(containerBox);
+		this.render();
 	}
 
-	_frame(object3D) {
+	_frame(box) {
 		const { camera, controls } = this;
-		const box = new THREE.Box3().setFromObject(object3D);
 		if (box.isEmpty()) return;
 		const center = box.getCenter(new THREE.Vector3());
 		const size   = box.getSize(new THREE.Vector3());
@@ -289,7 +305,7 @@ export class SingleSceneViewer {
 
 	clearContent() {
 		this.render();
-		this._sourceInfo = null; this._sourceContainer = null;
+		this._sourceInfo = null;
 		const materials = new Set(), textures = new Set();
 		this.tilesContainer?.traverse(node => {
 			node.geometry?.dispose();
@@ -326,6 +342,7 @@ export class SingleSceneViewer {
 
 	// ───────────────────── Debug Tiles helpers ─────────────────────
 	setDebugTiles(on) {
+		if (this._debugTilesOn === !!on) return;
 		this.render();
 		this._debugTilesOn = !!on;
 		if (this._debugTilesOn) this._ensureDebugHelpers();
@@ -343,7 +360,7 @@ export class SingleSceneViewer {
 			this.scene.add(helper);
 			this._debugHelpers.push(helper);
 		};
-		for (const child of this.tilesContainer.children) addHelperFor(child);
+		for (const tile of this.gltfArray) addHelperFor(tile.scene);
 	}
 
 	_clearDebugHelpers() {

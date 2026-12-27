@@ -5,26 +5,93 @@ import { SparsePaletteStore } from './sparse-palette-store.js';
 const linear = c => Math.round(255 * (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4));
 const lut = Uint8Array.from({ length: 256 }, (_, i) => linear(i / 255));
 
+// Chunk-ordered sparse grids already contain the colors in meshing order.
+// Keep just a local 15-bit cell number for each sample and borrow its color
+// from the immutable input. Only the current chunk needs expanded material IDs.
+// Fall back to the general store if a chunk is revisited or air is explicit.
+function groupedGrid(grid, blockGrid, onIndex) {
+  const indices = blockGrid ? blockGrid.indices : grid.sparse?.indices;
+  if (!indices || !indices.length) return;
+  const { x: nx, y: ny, z: nz } = grid.gridSize;
+  const { x: width, y: height } = blockGrid?.size ?? grid.gridSize;
+  const { x: ox, y: oy, z: oz } = blockGrid?.offset ?? { x: 0, y: 0, z: 0 };
+  const store = new SparsePaletteStore(nx, ny, nz);
+  const source = blockGrid ? blockGrid.data : grid.sparse.colors;
+  const cells = new Uint16Array(indices.length);
+  let chunk, last = -1;
+  for (let j = 0; j < indices.length; j++) {
+    if ((j & 262143) === 0) onIndex?.(j / indices.length);
+    if (blockGrid && source[j] < 0) return;
+    const i = indices[j], row = Math.floor(i / width), z0 = Math.floor(row / height);
+    const x = i - row * width + ox, y = row - z0 * height + oy, z = z0 + oz;
+    const cx = x >>> 5, cy = y >>> 5, cz = z >>> 5;
+    const key = store.indexer.key(cx, cy, cz);
+    if (key !== last) {
+      if (store.chunks.has(key)) return;
+      chunk = { cx, cy, cz, first: j, used: 0, boundary: null };
+      store.chunks.set(key, chunk);
+      last = key;
+    }
+    if (++chunk.used > 32768) return;
+    const a = x & 31, b = y & 31, c = z & 31;
+    cells[j] = a | (b << 5) | (c << 10);
+    // Same six face masks as SparsePaletteStore.set. Neighbor culling reads
+    // only these masks, never the temporary material IDs of another chunk.
+    if (a && a !== 31 && b && b !== 31 && c && c !== 31) continue;
+    const edge = chunk.boundary ??= new Uint32Array(192);
+    if (!a || a === 31) edge[(a ? 32 : 0) + c] |= 1 << b;
+    if (!b || b === 31) edge[(b ? 96 : 64) + a] |= 1 << c;
+    if (!c || c === 31) edge[(c ? 160 : 128) + b] |= 1 << a;
+  }
+  const ids = new Uint32Array(32768);
+  const load = store.loadRows.bind(store);
+  const linearInput = grid.colorSpace === 'linear';
+  store.loadRows = (chunk, rows, scratch) => {
+    const { first, used } = chunk;
+    if (blockGrid) {
+      for (let i = 0; i < used; i++) ids[i] = 0xff000000 | (source[first + i] + 1);
+    } else if (linearInput) {
+      for (let i = 0; i < used; i++) ids[i] = 0xff000000 | source[first + i];
+    } else {
+      for (let i = 0; i < used; i++) {
+        const c = source[first + i];
+        ids[i] = 0xff000000 | lut[c & 255] | (lut[(c >>> 8) & 255] << 8) | (lut[(c >>> 16) & 255] << 16);
+      }
+    }
+    chunk.cells = cells.subarray(first, first + used);
+    chunk.ids = ids;
+    const result = load(chunk, rows, scratch);
+    chunk.cells = chunk.ids = null;
+    return result;
+  };
+  return store;
+}
+
 function indexGrid(grid, blockGrid, options) {
+  let indexed = 0;
+  const grouped = groupedGrid(grid, blockGrid, f => { indexed = f; options.onIndex?.(f); });
+  if (grouped) return grouped;
   const { x: nx, y: ny, z: nz } = grid.gridSize;
   const store = new SparsePaletteStore(nx, ny, nz);
   if (blockGrid) {
     const { size, offset, data, indices } = blockGrid;
     for (let j = 0; j < data.length; j++) {
-      if ((j & 262143) === 0) options.onIndex?.(j / data.length);
+      if ((j & 262143) === 0) options.onIndex?.(Math.max(indexed, j / data.length));
       if (data[j] < 0) continue;
       const i = indices?.[j] ?? j;
-      store.set(i % size.x + offset.x, Math.floor(i / size.x) % size.y + offset.y,
-        Math.floor(i / (size.x * size.y)) + offset.z, 0xff000000 | (data[j] + 1));
+      const row = Math.floor(i / size.x), z = Math.floor(row / size.y);
+      store.set(i - row * size.x + offset.x, row - z * size.y + offset.y,
+        z + offset.z, 0xff000000 | (data[j] + 1));
     }
   } else if (grid.sparse) {
     const { indices, colors } = grid.sparse;
     for (let j = 0; j < indices.length; j++) {
-      if ((j & 262143) === 0) options.onIndex?.(j / indices.length);
+      if ((j & 262143) === 0) options.onIndex?.(Math.max(indexed, j / indices.length));
       const i = indices[j], c = colors[j];
       const rgb = grid.colorSpace === 'linear' ? c :
         lut[c & 255] | (lut[(c >>> 8) & 255] << 8) | (lut[(c >>> 16) & 255] << 16);
-      store.set(i % nx, Math.floor(i / nx) % ny, Math.floor(i / (nx * ny)), 0xff000000 | rgb);
+      const row = Math.floor(i / nx), z = Math.floor(row / ny);
+      store.set(i - row * nx, row - z * ny, z, 0xff000000 | rgb);
     }
   } else {
     iterateVoxelSamples(grid, ({ x, y, z, r, g, b }) => store.set(x, y, z,

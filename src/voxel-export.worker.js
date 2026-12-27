@@ -7,7 +7,7 @@ const writers = new Map([
   ['schematic', writeMCEditSchematic], ['mcfunction', writeMcfunction],
   ['mcfunction-zip', writeMcfunctionZip],
 ]);
-let grid, blocks;
+let grid, blocks, blocksOnly;
 self.onmessage = async ({ data }) => {
   let lastTime = -Infinity, stage;
   const report = (message, fraction) => {
@@ -18,7 +18,7 @@ self.onmessage = async ({ data }) => {
     self.postMessage({ status: 'progress', message, fraction });
   };
   try {
-    if (data.grid) { grid = data.grid; blocks = null; }
+    if (data.grid) { grid = data.grid; blocks = null; blocksOnly = false; }
     if (data.palette) { setExportBlockPalette(data.palette, data.bias); blocks = null; }
     if (!grid) throw new Error('No voxel grid to export');
     const { format, matrix } = data;
@@ -30,7 +30,15 @@ self.onmessage = async ({ data }) => {
     if (split) {
       const match = f => report('Matching Minecraft blocks', split * f);
       match(0);
-      blocks = buildBlockGrid(grid, { onProgress: match });
+      // The preview owns a separate copy. Keep only the cropped block
+      // frame on large exports, including for subsequent textured GLBs.
+      const reuseIndices = grid.sparse?.indices.length > 40_000_000 || (grid.sparse && !grid.sparse.colors);
+      blocks = buildBlockGrid(grid, { onProgress: match, reuseIndices });
+      if (reuseIndices) {
+        grid.sparse.colors?.buffer.transfer?.(0);
+        grid.sparse = null;
+        blocksOnly = true;
+      }
     }
     const encode = (message, f) => report(message, split + f * (1 - split));
     const zippedCommands = format === 'mcfunction-zip' || (format === 'mcfunction' && blocks.data.length > MAX_COMMANDS);
@@ -41,7 +49,7 @@ self.onmessage = async ({ data }) => {
       : await writers.get(format)(blocks, { asBlob: true, onProgress: f => encode(label, f) });
     if (!result?.size) throw new Error('The encoder returned an empty file');
     report('Preparing download', 1);
-    self.postMessage({ status: 'done', result, elapsedMs: performance.now() - start });
+    self.postMessage({ status: 'done', result, blocksOnly, elapsedMs: performance.now() - start });
   } catch (error) {
     self.postMessage({ status: 'error', message: error?.message || String(error) });
   }

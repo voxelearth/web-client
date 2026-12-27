@@ -862,7 +862,10 @@ class HUD {
     try {
       await this._buildScene(resolution);
     } catch (error) {
-      if (this._building === request) this._logSingleScene(`Voxelization error: ${error.message || error}`);
+      if (this._building === request) {
+        this._setSingleSceneVisibility(state.vox);
+        this._logSingleScene(`Voxelization error: ${error.message || error}`);
+      }
     } finally {
       if (this._building === request) {
         this._building = null;
@@ -884,28 +887,15 @@ class HUD {
     // Keep the previous preview until the replacement is ready. Serialize only
     // original sources, never the packed preview attached alongside them.
     const old = container.getObjectByName('singleSceneVoxels');
-    // The normalized source stays immutable until the viewer replaces its container.
-    // Reuse the serialized geometry and texture pixels across resolution changes.
-    if (viewer._sourceContainer !== container) {
-      container.updateMatrixWorld(true);
-      const source = new THREE.Group();
-      source.matrix.copy(container.matrixWorld);
-      source.matrixAutoUpdate = false;
-      for (const child of container.children) if (child !== old) source.add(child.clone(true));
-      source.updateMatrixWorld(true);
-      const containerBox = new THREE.Box3().setFromObject(source);
-      const size = containerBox.getSize(new THREE.Vector3());
-      const maxDim = Math.max(size.x, size.y, size.z, 1);
-      const lengths = source.children.map(child => new THREE.Box3().setFromObject(child)
-        .getSize(new THREE.Vector3()).length()).filter(d => d > 0 && Number.isFinite(d)).sort((a,b) => a-b);
-      const tileDiag = lengths[Math.floor(lengths.length / 2)] || maxDim;
-      viewer._sourceContainer = container;
-      viewer._sourceInfo = { source, containerBox, maxDim, tileDiag };
-    }
     const { source, containerBox, maxDim, tileDiag } = viewer._sourceInfo;
     const densitySetting = Math.max(1, Number(resolution) || 64);
     const tilesAcross = Math.max(1, maxDim / tileDiag);
     const computedResolution = Math.max(8, Math.round(densitySetting * tilesAcross));
+    // Avoid uploading hundreds of textures for a single transitory frame.
+    // The overview draws first. Switching to tiles or a failed build restores them.
+    if (!old && state.vox && computedResolution >= 1300) {
+      for (const tile of viewer.gltfArray) tile.scene.visible = false;
+    }
     this._logSingleScene(`Voxelizing at ${computedResolution} cells`, 0);
     await new Promise(resolve => requestAnimationFrame(resolve));
     if (myVersion !== this._ssVoxVersion || viewer.destroyed || viewer.tilesContainer !== container) return;
@@ -931,6 +921,10 @@ class HUD {
       return;
     }
 
+    // Release the idle worker's copy of the previous grid before allocating
+    // its replacement. The old preview and its original grid stay usable.
+    if (viewer.exportSession.worker && !viewer.exportSession.pending) viewer.exportSession.dispose();
+
     // Start a small overview in parallel, so even multi-million cell jobs
     // become navigable before the export grid finishes. Reuse it on resizes.
     const common = { model: source, renderer: viewer.renderer, scene: viewer.scene,
@@ -954,7 +948,11 @@ class HUD {
       ...common, resolution: overviewRes, needGrid: false, method: '2.5d-scan', onStart,
     }).then(result => {
       const mesh = result.voxelMesh;
-      if (stale() || canceled || !mesh?.children.length) { dispose(mesh); return; }
+      if (stale() || canceled || !mesh?.children.length) {
+        if (mesh) dispose(mesh);
+        if (!old && !canceled && !stale()) this._setSingleSceneVisibility(state.vox);
+        return;
+      }
       indexPackedOverview(mesh);
       preview = mesh;
       if (!old && state.vox) {
@@ -966,7 +964,9 @@ class HUD {
         viewer.render();
       }
     }).catch(error => {
-      if (!canceled) console.warn('Overview unavailable', error.message);
+      if (canceled || stale()) return;
+      if (!old) this._setSingleSceneVisibility(state.vox);
+      console.warn('Overview unavailable', error.message);
     });
     let vox;
     try {
@@ -1036,8 +1036,7 @@ class HUD {
     if (old) dispose(old);
     viewer.exportSession.dispose();
     // Ensure transforms are up-to-date before any material/shader compilation
-    try { container.updateMatrixWorld(true); } catch { }
-    try { voxelMesh.updateMatrixWorld(true); } catch { }
+    voxelMesh.updateWorldMatrix(true, true);
     viewer.voxelMeshes = [voxelMesh];
     viewer.voxelizer = vox;
 

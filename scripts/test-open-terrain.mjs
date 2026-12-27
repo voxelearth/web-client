@@ -13,11 +13,12 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 const density = Number(process.env.VOXEL_DENSITY || 256);
 const target = process.env.VOXEL_BASE_URL;
 const radius = Number(process.env.VOXEL_RADIUS || 520);
-assert.ok(radius >= 20 && radius <= 2000, 'USGS fixture covers radii up to 2000 m');
+assert.ok(radius >= 20 && radius <= 3000, 'USGS fixture covers radii up to 3000 m');
 const lat = 37.755, lon = -122.447;
-const span = radius > 1100 ? 800 : radius > 650 ? 480 : 320;
+const span = radius > 2000 ? 1200 : radius > 1100 ? 800 : radius > 650 ? 480 : 320;
 const width = span + 1;
-const bbox = span === 800 ? '-122.472,37.735,-122.422,37.775'
+const bbox = span === 1200 ? '-122.4845,37.725,-122.4095,37.785'
+  : span === 800 ? '-122.472,37.735,-122.422,37.775'
   : span === 480 ? '-122.462,37.743,-122.432,37.767' : '-122.457,37.747,-122.437,37.763';
 const source = `https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=${bbox}&bboxSR=4326&imageSR=4326&format=tiff&pixelType=F32&compression=NONE&size=${width},${width}&adjustAspectRatio=false&f=image`;
 const response = await fetch(source, { signal: AbortSignal.timeout(60000) });
