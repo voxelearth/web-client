@@ -24,7 +24,7 @@ new MutationObserver(() => {
 }).observe(cameraIcon, { childList: true });
 
 $('#open-scene').addEventListener('click', () => $('[data-model="single-scene"]').click());
-for (const button of document.querySelectorAll('#scene-nav button[data-section]')) {
+for (const button of document.querySelectorAll('#scene-nav button')) {
   button.addEventListener('click', () => {
     const target = document.getElementById(button.dataset.section);
     target.scrollIntoView({ block: 'start' });

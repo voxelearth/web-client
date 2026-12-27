@@ -111,21 +111,22 @@ option { background: var(--panel); color: white; }
 .single-scene-active #map-resolution,
 #settings-menu:has(#toggle-vox:checked) #textures-hint { display: none; }
 #settings-menu :is(#toggle-vox, #toggle-mc):checked + div { background: #188364; }
-#scene-nav #single-scene-options {
+#single-scene-options {
   display: flex; align-items: center; justify-content: center; gap: 5px;
-  flex: 1.25; padding-inline: 2px;
+  margin-left: auto; padding: 6px 10px; font-size: 12px; font-weight: 550;
+  border: var(--edge); border-radius: 8px; background: #ffffff09; color: #e2edf3;
 }
 #single-scene-options [data-icon] svg { width: 14px; height: 14px; }
-#scene-nav #single-scene-options[aria-expanded=true] { background: #75edc124; color: var(--accent); }
+#single-scene-options[aria-expanded=true] { background: #75edc124; color: var(--accent); }
 .single-scene-active :is(#settings-menu, #voxel-methods-menu) .glass {
   width: 100%; max-width: none; background: var(--panel); overscroll-behavior: contain;
 }
 @media (min-width: 769px) and (pointer: fine), (min-width: 800px) and (max-height: 600px) {
   .single-scene-active :is(#settings-menu, #voxel-methods-menu) {
-    inset: min(150px, 19dvh) auto auto 372px; width: min(350px, calc(100vw - 392px)); padding: 0;
+    inset: var(--options-top, 88px) auto auto 372px; width: min(350px, calc(100vw - 392px)); padding: 0;
   }
   .single-scene-active :is(#settings-menu, #voxel-methods-menu) .glass {
-    max-height: calc(100dvh - min(150px, 19dvh) - 16px);
+    max-height: calc(100dvh - 32px);
   }
 }
 @media (max-width: 768px), (pointer: coarse) and (min-height: 601px) {

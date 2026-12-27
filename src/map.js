@@ -148,6 +148,15 @@ class HUD {
     }
 
     const options = document.querySelector('#single-scene-options');
+    const positionOptions = () => {
+      if (options?.getAttribute('aria-expanded') !== 'true') return;
+      const popup = menu.classList.contains('hidden') ? voxelMethodsMenu : menu;
+      const anchor = options.getBoundingClientRect();
+      const top = Math.min(anchor.top - 16, window.innerHeight - popup.offsetHeight - 16);
+      popup.style.setProperty('--options-top', Math.max(16, top) + 'px');
+    };
+    document.querySelector('#scene-fields')?.addEventListener('scroll', positionOptions, { passive: true });
+    window.addEventListener('resize', positionOptions);
     const openMenu = () => {
       console.log('Opening menu');
       menu.classList.remove('hidden');
@@ -167,11 +176,13 @@ class HUD {
       console.log('Opening voxel methods menu');
       menu?.classList.add('hidden');
       voxelMethodsMenu?.classList.remove('hidden');
+      positionOptions();
     };
     const backToSettings = () => {
       console.log('Going back to settings menu');
       voxelMethodsMenu?.classList.add('hidden');
       menu?.classList.remove('hidden');
+      positionOptions();
     };
 
     // Add event listeners with proper event handling
@@ -191,6 +202,7 @@ class HUD {
       if (options.getAttribute('aria-expanded') === 'true') return hideMenu();
       options.setAttribute('aria-expanded', 'true');
       openMenu();
+      positionOptions();
       menu.querySelector('.glass').scrollTop = 0;
       closeMenu.focus({ preventScroll: true });
     });
